@@ -131,10 +131,10 @@ export function neutralize(el: Element): boolean {
 }
 
 /** Neutralize `root` and everything under it. */
-export function neutralizeTree(root: Element): Element[] {
+export function neutralizeTree(root: Element, keep?: (e: Element) => boolean): Element[] {
   const out: Element[] = [];
-  if (neutralize(root)) out.push(root);
-  for (const e of Array.from(root.querySelectorAll("*"))) if (neutralize(e)) out.push(e);
+  if (!keep?.(root) && neutralize(root)) out.push(root);
+  for (const e of Array.from(root.querySelectorAll("*"))) if (!keep?.(e) && neutralize(e)) out.push(e);
   return out;
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "obmp-agent",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Shim for @obsidian-mp/agent: npx obmp-agent",
   "type": "module",
   "license": "MIT",

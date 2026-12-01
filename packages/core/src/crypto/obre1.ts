@@ -204,7 +204,10 @@ export function openOpSigned(op: W.ClientOpBody, ftype: number, roomId: Uint8Arr
 
 // ---------- 5.8 chain and fingerprint ----------
 export const chainHash = (prev: Uint8Array, seq: bigint | number, epoch: number, etype: number, entry: Uint8Array) =>
-  sha256(cat(A("obre1-chain-v1"), prev, u64(seq), u32(epoch), u8(etype), sha256(entry)));
+  chainHashOf(prev, seq, epoch, etype, sha256(entry));
+/** chainHash with sha256(entry) already known (an own op's opHash from buildOp). */
+export const chainHashOf = (prev: Uint8Array, seq: bigint | number, epoch: number, etype: number, entrySha256: Uint8Array) =>
+  sha256(cat(A("obre1-chain-v1"), prev, u64(seq), u32(epoch), u8(etype), entrySha256));
 export function safetyFingerprint(adminPub: Uint8Array, epoch: number, coversChainHash: Uint8Array): string {
   const h = sha256(cat(A("obre1-fpr-v1"), adminPub, u32(epoch), coversChainHash));
   let bits = 0n;

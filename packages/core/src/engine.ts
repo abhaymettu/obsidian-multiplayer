@@ -23,6 +23,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { vvAt, vvOf } from "./doc/vv.js";
 const TE = new TextEncoder();
 const SEG_UNSAFE = /[\/\\\u0000-\u001f\u007f]/;
+const PERSIST_MS = 1000, PERSIST_MAX_MS = 5000, PERSIST_COST_FACTOR = 20;
 type TreeNode = LoroTreeNode;
 type JNode = { id: string; meta: Record<string, unknown>; children?: JNode[] };
 
@@ -33,7 +34,8 @@ const rnd = (o: EngineOptions, n: number) => { const b = new Uint8Array(n); o.ra
 /** u32-length-prefixed list of byte strings (cold docs' pending updates in StorePort 'pend') */
 const packList = (l: Uint8Array[]) => cat(...l.flatMap((u) => [u32(u.length), u]));
 const unpackList = (b: Uint8Array) => { const out: Uint8Array[] = []; const v = new DataView(b.buffer, b.byteOffset, b.byteLength); for (let i = 0; i + 4 <= b.length;) { const n = v.getUint32(i); out.push(b.slice(i + 4, i + 4 + n)); i += 4 + n; } return out; };
-const enc = (x: unknown) => A(JSON.stringify(x, (_k, v) => (v instanceof Uint8Array ? { $b: b64u(v) } : typeof v === "bigint" ? { $n: String(v) } : v)));
+const encRep = (_k: string, v: unknown) => (v instanceof Uint8Array ? { $b: b64u(v) } : typeof v === "bigint" ? { $n: String(v) } : v);
+const enc = (x: unknown) => A(JSON.stringify(x, encRep));
 /** A doc_id (or blob_id) written by a peer: 16 bytes of strict base64url, else null (design-gate plain 14). */
 const docIdOf = (s: unknown): Uint8Array | null => { if (typeof s !== "string" || s.length !== 22) return null; try { const b = unb64u(s); return b.length === 16 ? b : null; } catch { return null; } };
 const dec = <T>(b: Uint8Array): T => JSON.parse(utf8(b), (_k, v) => (v && typeof v === "object" && "$b" in v ? unb64u(v.$b) : v && typeof v === "object" && "$n" in v ? BigInt(v.$n) : v)) as T;
@@ -181,9 +183,9 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
           emit({ type: "alert", alert: { code: "PEER_ID_COLLISION", roomIdB64u: this.roomIdB64u, detail: "peer id reused remotely; minted a new one" } });
           return peer;
         },
-        localUpdate: (docId, u) => { if (this.role >= 3) void this.room.submit(C.opPlain(docId, 1, u)); this.schedulePersist(); if (eq(docId, INDEX_DOC_ID)) { this.viewCache = null; this.checkFiles(); } else this.disk?.onDocChanged(docId, false); },
+        localUpdate: (docId, u, meta) => { this.frDirty.add(hex(docId)); if (this.role >= 3) void this.room.submit(C.opPlain(docId, 1, u), W.FT.OP_DELTA, meta); this.schedulePersist(); if (eq(docId, INDEX_DOC_ID)) { this.viewCache = null; this.checkFiles(); } else this.disk?.onDocChanged(docId, false); },
         changed: (id, by) => {
-          this.schedulePersist();
+          this.frDirty.add(hex(id)); this.schedulePersist();
           if (eq(id, INDEX_DOC_ID)) { this.viewCache = null; this.checkFiles(); if (by !== "localImport") { void Promise.resolve().then(() => this.moveBeatsDelete()); this.scheduleReconcile(); } }
           else if (by !== "localImport" && by !== "checkout") { this.untrashOnEdit(id); this.disk?.onDocChanged(id, true); }
         },
@@ -196,9 +198,11 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
           holdOutbox: () => this.ownPaused(),
           apply: async (a) => {
             // barrier entries (agent authors, the policy doc) are judged against the exact accepted state before them,
-            // so the catch-up buffer is imported first; they are never batched (2.4: sequence order)
+            // so the buffer is imported first; they are never batched (2.4: sequence order). Ordinary entries, live
+            // ones included, wait in the buffer until the room's flush (end of an OP_BATCH, or of a run of queued
+            // OP_FANOUT frames): Loro's import of a concurrent op costs O(history), so one import per run (KILL-12)
             const barrier = this.isBarrier(a);
-            if (!barrier && a.kind === 1 && !a.checkpoint && (a.catchup === true || a.replay === true) && !x.noBatch && this.docs.isHot(a.docId)) { this.replayBuf.push(a); return; }
+            if (!barrier && a.kind === 1 && !a.checkpoint && !x.noBatch && this.docs.isHot(a.docId)) { this.replayBuf.push(a); return; }
             // Plan 2: tail entries wait until the checkpoint docs are in (barrier entries judge against that state)
             if (this.room.checkpointPending && !a.checkpoint) { this.replayBuf.push(a); return; }
             if (!a.checkpoint) { this.flushReplay(); while (this.replayWait) await this.replayWait; }
@@ -211,7 +215,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
             const cap = a.capId ? b64u(a.capId) : undefined, oh = a.opHash ?? "";
             if (!a.checkpoint && x.onScratch && this.docs.isHot(a.docId)) this.scratch([a]);
             x.onImport?.(0, this.roomIdB64u, oh, cap);
-            try { if (a.checkpoint) this.docs.importSnapshot(a.docId, a.update, oh || undefined); else this.docs.importRemote(a.docId, a.update, a.replay === true, oh); }
+            try { if (a.checkpoint) this.docs.importSnapshot(a.docId, a.update, oh || undefined); else this.docs.importRemote(a.docId, a.update, a.replay === true, oh, a.endVV); }
             catch (err) { if (err instanceof WebAssembly.RuntimeError) x.onTrap?.(this.roomIdB64u, oh, cap); throw err; }
             finally { x.onImport?.(1, this.roomIdB64u, oh, cap); }
             this.accepted(a);
@@ -228,7 +232,13 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
           docVV: () => [],
           stamp: (st) => { const f = () => { if (this.disk && this.deviceTag) this.disk.onStamp(st.docId, st.h128, st.frontiers, st.deviceTag, eq(st.deviceTag, this.deviceTag)); }; if (this.replayBuf.length && (this.room.checkpointPending || this.replayWait)) this.replayAfter.push(f); else { this.flushReplay(); f(); } },
           synced: () => { this.flushReplay(true); return this.onSynced(); },
-          drained: () => { this.flushReplay(); if (!this.rejoining) for (const e of this.docs.docs.values()) this.syncedFr.set(hex(e.id), e.doc.frontiers()); },
+          drained: () => {
+            this.flushReplay(); if (this.rejoining) return;
+            // perf-op: a drain follows every acked keystroke; only a doc that changed since its last snapshot (or was
+            // rebuilt, or has none) is read again, the rest keep frontiers that are still exact
+            for (const [k, e] of this.docs.docs) if (this.frDirty.has(k) || this.frDoc.get(k) !== e.doc || !this.syncedFr.has(k)) { this.syncedFr.set(k, e.doc.frontiers()); this.frDoc.set(k, e.doc); }
+            this.frDirty.clear();
+          },
       };
     }
     /** scratch-import reading of remote entries for one hot doc, in sequence order, before they commit */
@@ -289,7 +299,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       if (a.kind === 2) { this.keepProposal(a.docId, a.update, a.capId ?? undefined); a.confirm?.(); return; }
       const cap = a.capId ? b64u(a.capId) : undefined, oh = a.opHash ?? "";
       x.onImport?.(0, this.roomIdB64u, oh, cap);
-      try { this.docs.importRemote(a.docId, a.update, a.replay === true, oh); this.accepted(a); }
+      try { this.docs.importRemote(a.docId, a.update, a.replay === true, oh, a.endVV); this.accepted(a); }
       catch (err) { if (err instanceof WebAssembly.RuntimeError) { x.onTrap?.(this.roomIdB64u, oh, cap); return; } if (oh) this.room.quarantine(this.quarDocOf(oh, a.docId), a.capId, `import failed: ${(err as Error).message}`); }
       finally { x.onImport?.(1, this.roomIdB64u, oh, cap); }
     }
@@ -308,14 +318,17 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         }
         let ok = false;
         if (x.onScratch && this.docs.isHot(id)) this.scratch(list);
-        x.onImport?.(0, this.roomIdB64u, "batch", undefined);
-        try { if (this.docs.isHot(id)) { this.docs.importRemoteBatch(id, list.map((a) => ({ update: a.update, own: a.replay === true, endVV: a.endVV }))); ok = true; for (const a of list) this.accepted(a); } }
-        catch (err) { if (err instanceof WebAssembly.RuntimeError) { x.onTrap?.(this.roomIdB64u, "batch", undefined); return; } }
-        finally { x.onImport?.(1, this.roomIdB64u, "batch", undefined); }
+        // a run of one (an idle live frame) takes the per-op path below, so a decode watchdog names its op hash
+        if (list.length > 1) {
+          x.onImport?.(0, this.roomIdB64u, "batch", undefined);
+          try { if (this.docs.isHot(id)) { this.docs.importRemoteBatch(id, list.map((a) => ({ update: a.update, own: a.replay === true, endVV: a.endVV }))); ok = true; for (const a of list) this.accepted(a); } }
+          catch (err) { if (err instanceof WebAssembly.RuntimeError) { x.onTrap?.(this.roomIdB64u, "batch", undefined); return; } }
+          finally { x.onImport?.(1, this.roomIdB64u, "batch", undefined); }
+        }
         if (!ok) for (const a of list) {     // one by one: a bad entry is quarantined alone, as on the unbatched path
           const cap = a.capId ? b64u(a.capId) : undefined, oh = a.opHash ?? "";
           x.onImport?.(0, this.roomIdB64u, oh, cap);
-          try { this.docs.importRemote(a.docId, a.update, a.replay === true, oh); this.accepted(a); }
+          try { this.docs.importRemote(a.docId, a.update, a.replay === true, oh, a.endVV); this.accepted(a); }
           catch (err) { if (err instanceof WebAssembly.RuntimeError) { x.onTrap?.(this.roomIdB64u, oh, cap); return; } if (oh) this.room.quarantine(this.quarDocOf(oh, a.docId), a.capId, `import failed: ${(err as Error).message}`); else emit({ type: "alert", alert: { code: "ERR_DECODE_QUARANTINED", roomIdB64u: this.roomIdB64u, detail: `checkpoint doc: ${(err as Error).message}` } }); }
           finally { x.onImport?.(1, this.roomIdB64u, oh, cap); }
         }
@@ -342,7 +355,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     foreignSpans(a: Applied): Array<{ peer: bigint; from: number; to: number }> {
       // the KA2 null arm (random ingest peer ids) models a build without derived peers, where PB has nothing to check
       if (x.mutant?.noPeerBinding || this.disk?.h.mutant?.randomPeer || !a.author || a.kind !== 1) return [];
-      try { return headerSpans(a.update).filter((sp) => !C.peerBoundTo(sp.peer, a.author!.capId)); } catch { return []; }
+      try { return (a.spans ?? headerSpans(a.update)).filter((sp) => !C.peerBoundTo(sp.peer, a.author!.capId)); } catch { return []; }
     }
     /** a derived peer (ingest, repair, redelete: 5.14) re-hashes from its commit message; agents never use one */
     verifyDerived(docId: DocId, sc: Scratch, foreign: Array<{ peer: bigint }>, fork?: LoroDoc): string | null {
@@ -539,7 +552,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       if (!given) try { spans = headerSpans(body); } catch { return; }
       const d = hex(docId), cap = hex(this.rec.capId);
       for (const s of spans) this.ledger.push({ doc: d, peer: String(s.peer), from: s.from, to: s.to, cap, seq: Number(seq) });
-      if (!this.ledgerT) this.ledgerT = o.clock.setTimeout(() => { this.ledgerT = null; void o.store.put("ledger", this.roomIdB64u, enc(this.ledger)).catch(() => undefined); }, 1000);
+      this.saveLedgerSoon();
     }
     /** the cap (hex) behind each peer of a doc: the ledger first, then tag32 of the peer (PB, 2.5.1) */
     private capOfPeer(docId: DocId): (peer: string) => string | undefined {
@@ -558,6 +571,8 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     }
     // ---------- trim epoch: rejoin as a disk peer (SPEC 4.6, 02 1.6) ----------
     syncedFr = new Map<string, ReturnType<LoroDoc["frontiers"]>>();
+    /** docs changed since the last drain's snapshot, and the LoroDoc each snapshot was read from (a rebuilt doc is read again) */
+    frDirty = new Set<string>(); frDoc = new Map<string, LoroDoc>();
     /** kind = 2 proposal blobs (proposal_id(16) || loro update) by doc hex then proposal hex: stored, never imported
      *  into a replicated LoroMap (SPEC 4.2, 02 2.12); kept in StorePort "proposals" so a restart keeps them */
     propStore = new Map<string, Map<string, Uint8Array>>();
@@ -594,7 +609,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       this.rejoinPending = saved;
       this.disk?.stop(); this.diskStarted = false;
       if (o.disk) { this.disk = new DiskPeer(this.diskHost(o.disk)); await o.store.put("shadow", `${this.roomIdB64u}:index`, A("[]")).catch(() => undefined); }
-      this.docs.free(); this.syncedFr.clear();
+      this.docs.free(); this.syncedFr.clear(); this.frDoc.clear(); this.frDirty.clear();
       const peer = C.boundPeer(this.rec.capId, new DataView(rnd(o, 4).buffer).getUint32(0));
       await o.store.put("peer", this.roomIdB64u, u64(peer)).catch(() => undefined);
       this.docs = this.makeDocs(peer);
@@ -939,16 +954,22 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       return false;
     }
     get state(): ShareHandle["state"] { return this.room.state; }
+    /** persist tick: 1 s, stretched so snapshot exports take at most 1/PERSIST_COST_FACTOR of the time (a flood of
+     *  remote ops grows the snapshot; local ops are already durable in the outbox, remote ones refetch from the
+     *  resume point) */
+    persistMs = PERSIST_MS;
     schedulePersist() {
       if (this.persistT) return;
-      this.persistT = o.clock.setTimeout(() => { this.persistT = null; void this.persistDocs(); }, 1000);
+      this.persistT = o.clock.setTimeout(() => { this.persistT = null; void this.persistDocs(); }, this.persistMs);
     }
     async persistDocs() {
       // the chain point these snapshots cover, taken in the same tick as the snapshots (resume point after a crash)
       // buffered catch-up entries are sequenced but not yet in the docs: the snapshots cover only what precedes them
       const at = this.rejoining ? null : this.coveredPoint();
       const docs = this.docs;
+      const t0 = performance.now();
       const snaps = docs.snapshots(this.roomIdB64u);   // the store key: a doc unchanged since its export under it is skipped
+      this.persistMs = Math.round(Math.min(PERSIST_MAX_MS, Math.max(PERSIST_MS, (performance.now() - t0) * PERSIST_COST_FACTOR)));
       await o.store.put("docids", this.roomIdB64u, enc(this.allDocIds())).catch(() => undefined);
       for (const [id, snap] of snaps) {
         if (!docs.isLatestSnapshot(id, snap)) continue;    // evicted and taken again since: that write is newer (plain 11)
@@ -1087,6 +1108,8 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       let certs: Uint8Array[], capId: Uint8Array;
       if (this.role === 4) {
         capId = this.nextAdminCap ?? rnd(o, 16); this.nextAdminCap = undefined;
+        // U3: a delegated ADMIN whose own cert expires mints no agent key that outlives it (Never included)
+        if (this.issuerChain().length && own.expiresAt !== 0n && (exp === 0n || exp > own.expiresAt)) exp = own.expiresAt;
         certs = this.cert(capId, lk.pub, lk.kxPub, role, 3, exp);
       } else {
         // sponsored form (2.1): a direct WRITE member issues agent leaves only, derived cap_id, inside its role and expiry
@@ -1242,17 +1265,30 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     // ---------- attribution ledger (AINV-10) ----------
     ledger: Array<{ doc: string; peer: string; from: number; to: number; cap: string; seq: number }> = [];
     private ledgerT: unknown = null;
+    /** The ledger's stored JSON, built entry by entry: it is append-only and gains a row per acknowledged op, so
+     *  serializing all of it every second made a long session pay O(rows) per save (72 us per keystroke at 3,000
+     *  rows). Same bytes as enc(this.ledger); a replaced or shortened array starts over. */
+    private ledgerJson: { arr: unknown[]; n: number; s: string } | null = null;
+    ledgerBytes(): Uint8Array {
+      const L = this.ledger; let c = this.ledgerJson;
+      if (!c || c.arr !== L || c.n > L.length) c = this.ledgerJson = { arr: L, n: 0, s: "" };
+      for (; c.n < L.length; c.n++) c.s += (c.n ? "," : "") + JSON.stringify(L[c.n], encRep);
+      return A("[" + c.s + "]");
+    }
+    private saveLedgerSoon() {
+      if (!this.ledgerT) this.ledgerT = o.clock.setTimeout(() => { this.ledgerT = null; void o.store.put("ledger", this.roomIdB64u, this.ledgerBytes()).catch(() => undefined); }, 1000);
+    }
     async loadLedger() { const b = await o.store.get("ledger", this.roomIdB64u).catch(() => null); if (b) try { this.ledger = dec<Share["ledger"]>(b); } catch { this.ledger = []; } }
     /** an accepted remote entry: confirmed_vv advances, the ledger records its spans, "op" fires */
     accepted(a: Applied) {
       a.confirm?.();
       if (!a.author || a.checkpoint || a.kind !== 1) return;
       let spans: Array<{ peer: bigint; from: number; to: number }> = [];
-      try { spans = headerSpans(a.update); } catch { return; }
+      try { spans = a.spans ?? headerSpans(a.update); } catch { return; }
       const d = hex(a.docId), cap = hex(a.author.capId), seq = Number(a.seq);
       this.turn(a.docId, cap, C.isAgent(a.author.certs[0]!));
       for (const s of spans) this.ledger.push({ doc: d, peer: String(s.peer), from: s.from, to: s.to, cap, seq });
-      if (!this.ledgerT) this.ledgerT = o.clock.setTimeout(() => { this.ledgerT = null; void o.store.put("ledger", this.roomIdB64u, enc(this.ledger)).catch(() => undefined); }, 1000);
+      this.saveLedgerSoon();
       if (eq(a.docId, POLICY_DOC_ID)) this.policyChanged();
       if (listeners.op.size) emit({ type: "op", op: { roomIdB64u: this.roomIdB64u, docIdB64u: b64u(a.docId), path: this.pathForDoc(a.docId), capIdB64u: b64u(a.author.capId), seq, agent: C.isAgent(a.author.certs[0]!), kind: 1, spans: spans.map((s) => ({ peer: String(s.peer), from: s.from, to: s.to })) } });
     }
@@ -1545,7 +1581,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         local(tr) {
           if (self.role < 3) return;
           const p = prefix();
-          if (p !== null && tr.every((d) => d.from >= p.length)) applyDeltas(doc, tr.map((d) => ({ from: d.from - p.length, to: d.to - p.length, insert: d.insert })));
+          if (p !== null && tr.every((d) => d.from >= p.length)) applyDeltas(doc, tr.map((d) => ({ from: d.from - p.length, to: d.to - p.length, insert: d.insert })), text);
           else {
             // an edit inside the frontmatter (or a model kind): the whole editor text is ingested as the disk would be
             const full = applyTo(want(), tr);

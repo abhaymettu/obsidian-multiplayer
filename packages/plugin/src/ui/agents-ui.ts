@@ -16,9 +16,11 @@ import {
   pillState,
   pillText,
   clientCommand,
+  copyCommandFor,
   rollbackFromSeq,
   storeAgentKey,
   pickWithConfirm,
+  rollbackCounts,
 } from "../agents";
 import { shapeSvg } from "../shared/presence";
 import { spellBidi } from "../shared/shield";
@@ -159,7 +161,7 @@ export function renderAgentForm(el: HTMLElement, app: App, ctrl: Controller, roo
   copyKey.addEventListener("click", () => void run(copyKey, (m) => copySecret(m.key)));
   // built at click time: Client and Runs on can change after the key is minted
   copyCmd.addEventListener("click", () =>
-    void run(copyCmd, (m) => navigator.clipboard.writeText(clientCommand(st.client, m.stored ?? m.alias, st.runsOn))),
+    void run(copyCmd, (m) => navigator.clipboard.writeText(copyCommandFor(st.client, st.runsOn, m, Platform.isDesktopApp ? writeKeyFile : undefined))),
   );
   connect.addEventListener("click", () =>
     void run(connect, async (m) => {
@@ -224,7 +226,7 @@ export function renderAgentRows(el: HTMLElement, app: App, ctrl: Controller, roo
   }
   if (rows.length && ctrl.handle(room)?.role === 4) {
     const all = el.createEl("button", { text: "Pause all agents", cls: "obmp-pause-all" });
-    all.addEventListener("click", () => void pauseAllToast(ctrl, room));
+    all.addEventListener("click", () => void pauseAllToast(ctrl, [room]));
   }
 }
 
@@ -257,9 +259,9 @@ async function remint(ctrl: Controller, room: string, r: AgentRowModel, mode: Ag
   }
 }
 
-export async function pauseAllToast(ctrl: Controller, room: string): Promise<void> {
+export async function pauseAllToast(ctrl: Controller, rooms: readonly string[]): Promise<void> {
   try {
-    await ctrl.pauseAll(room, true);
+    await Promise.all(rooms.map((room) => ctrl.pauseAll(room, true)));
   } catch (e) {
     new Notice((e as Error).message);
     return;
@@ -273,11 +275,11 @@ export async function pauseAllToast(ctrl: Controller, room: string): Promise<voi
   const n = new Notice(frag, 10_000);
   revoke.addEventListener("click", () => {
     n.hide();
-    void ctrl.revokeAll(room).catch((e: Error) => new Notice(e.message));
+    void Promise.all(rooms.map((room) => ctrl.revokeAll(room))).catch((e: Error) => new Notice(e.message));
   });
   resume.addEventListener("click", () => {
     n.hide();
-    void ctrl.pauseAll(room, false).catch((e: Error) => new Notice(e.message));
+    void Promise.all(rooms.map((room) => ctrl.pauseAll(room, false))).catch((e: Error) => new Notice(e.message));
   });
 }
 
@@ -355,10 +357,7 @@ function renderRollbackResult(out: HTMLElement, res: RollbackResult): void {
     return;
   }
   const head = out.createDiv({ cls: "obmp-rollback-counts" });
-  head.createSpan({ text: `${res.docs} files` });
-  if (res.revoked) head.createSpan({ text: "Revoked" });
-  head.createSpan({ text: `${res.orphans?.length ?? 0} orphans` });
-  head.createSpan({ text: `${res.tainted?.length ?? 0} tainted` });
+  for (const t of rollbackCounts(res)) head.createSpan({ text: t });
   const list = (label: string, rows: string[]) => {
     if (!rows.length) return;
     const d = out.createEl("details", { cls: "obmp-rollback-list" });
@@ -440,17 +439,29 @@ export class AgentPill {
     };
   }
   private offs: (() => void) | null = null;
+  private popKey = "";
   private fill(): void {
     if (!this.pop || !this.room) return;
-    if (this.pop.contains(document.activeElement) && document.activeElement !== this.pop) return; // never yank focus
+    const key = `${this.room}|${this.ctrl.handle(this.room)?.role}|${JSON.stringify(this.ctrl.rows(this.room))}`;
+    if (key === this.popKey) return;
+    this.popKey = key;
+    // never yank focus: a re-render (Pause just clicked, a policy change) puts it back on the same control of the same row
+    const act = document.activeElement as HTMLElement | null;
+    const held = act && act !== this.pop && this.pop.contains(act) ? act : null;
+    const cap = held?.closest<HTMLElement>("[data-cap]")?.dataset.cap;
+    const ctl = held ? [...held.classList].find((c) => c.startsWith("obmp-")) : undefined;
     this.pop.empty();
     this.pop.createDiv({ cls: "obmp-pop-title", text: "Agents" });
     renderAgentRows(this.pop.createDiv({ cls: "obmp-people" }), this.app, this.ctrl, this.room);
+    if (!held) return;
+    const row = cap ? [...this.pop.querySelectorAll<HTMLElement>("[data-cap]")].find((e) => e.dataset.cap === cap) : null;
+    (ctl ? (row ?? this.pop).querySelector<HTMLElement>(`.${ctl}`) : null)?.focus();
   }
   close(): void {
     this.offs?.();
     this.offs = null;
     this.pop?.remove();
     this.pop = null;
+    this.popKey = "";
   }
 }

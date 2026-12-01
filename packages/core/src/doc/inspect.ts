@@ -16,7 +16,11 @@ export interface Scratch {
 
 /** The spans an update advances, from its header alone: per peer [start, end) of the partial version vectors. */
 export function headerSpans(update: Uint8Array): Array<{ peer: bigint; from: number; to: number }> {
-  const m = decodeImportBlobMeta(update, false);
+  return metaSpans(decodeImportBlobMeta(update, false));
+}
+
+/** headerSpans of an already decoded header (the room decodes each remote entry's header once) */
+export function metaSpans(m: ReturnType<typeof decodeImportBlobMeta>): Array<{ peer: bigint; from: number; to: number }> {
   const st = m.partialStartVersionVector.toJSON() as Map<string, number>, en = m.partialEndVersionVector.toJSON() as Map<string, number>;
   const out: Array<{ peer: bigint; from: number; to: number }> = [];
   for (const [p, e] of en) { const s = st.get(p) ?? 0; if (e > s) out.push({ peer: BigInt(p), from: s, to: e }); }

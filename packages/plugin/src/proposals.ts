@@ -3,17 +3,11 @@
 import { editorInfoField, Notice } from "obsidian";
 import { type Extension, RangeSet, StateEffect, StateField } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, GutterMarker, gutter, WidgetType } from "@codemirror/view";
-import type { ProposalInfo } from "@obsidian-mp/core";
+import { type PendingProposal, pendingFor } from "./proposals-pending";
 import type { Controller } from "./controller";
-import { presenceIndex, shapeSvg } from "./shared/presence";
+import { shapeSvg } from "./shared/presence";
 import { spellBidi } from "./shared/shield";
 
-export interface PendingProposal extends ProposalInfo {
-  name: string;
-  shape: number;
-  /** proposed body, only when the core exposes it (handle.proposalText, a core ask) */
-  text?: string;
-}
 
 const setPending = StateEffect.define<PendingProposal[]>();
 const setOpen = StateEffect.define<string | null>();
@@ -145,25 +139,6 @@ class ReviewWidget extends WidgetType {
   override ignoreEvent(): boolean {
     return true;
   }
-}
-
-function pendingFor(ctrl: Controller, vaultPath: string): PendingProposal[] {
-  const rec = ctrl.recordFor(vaultPath);
-  if (!rec) return [];
-  const room = rec.room_id_b64u;
-  const h = ctrl.handle(room) as (ReturnType<Controller["handle"]> & { proposalText?: (p: string, pid: string) => string | undefined }) | undefined;
-  if (!h || h.role < 3) return [];
-  const rel = ctrl.relPath(rec, vaultPath);
-  const agents = new Map(ctrl.policy(room).agents.map((a) => [a.capIdB64u, a.name]));
-  return ctrl.proposalsFor(room, rel).map((p) => {
-    let text: string | undefined;
-    try {
-      text = h.proposalText?.(rel, p.pidHex);
-    } catch {
-      text = undefined;
-    }
-    return { ...p, name: (p.fromCapB64u && agents.get(p.fromCapB64u)) || "Agent", shape: p.fromCapB64u ? presenceIndex(p.fromCapB64u) : 0, text };
-  });
 }
 
 /** Accept or reject one proposal, with a short notice. */

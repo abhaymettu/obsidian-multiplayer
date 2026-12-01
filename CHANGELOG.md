@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.1 (2026-12-01)
+
+Performance and bug fixes. No interface changes.
+
+**Sync and performance**
+- A peer keeps up with a burst of live edits: remote ops that queue up import as one batch per note, not one at a time. 20 writers at 25 ops/s no longer leave a reader behind for good.
+- Lighter keystrokes: a local edit reuses its own version metadata, the attribution ledger saves incrementally, and SHA-256, HMAC, HKDF and XChaCha20-Poly1305 run on the runtime's native crypto where it has them, checked against the JS code at load.
+- A remote op's header is read once, not three or four times.
+- Many new keys at once no longer stall the engine: signature tables are built only on the JS path.
+- Under a flood of remote edits, saving note snapshots slows to keep its share of CPU small; your own edits are saved at once as before.
+
+**Fixes**
+- Media opened with **Load** stays loaded in Reading view, Canvas and hover previews.
+- Canvas cards in a live share show bidi markers in names with the media shield off too; the share dialog's revoke notice and labels show them as well.
+- A delegated admin whose own key expires cannot mint an agent key that outlives it, "Never" included.
+- `NativeVaultBackend`: the durability check refuses a file swapped for a hard link to a file outside the vault.
+- **Pause** and **Resume** in the Agents popover update the row at once, and focus stays on the button.
+- An agent that just edited without a live session (a one-shot CLI edit) shows **Writing** the file, not Offline.
+- Rollback results read "1 file" and "1 orphan".
+- **Pause all agents** in the command palette pauses agents in every share you own, not only one.
+- **Copy command** with Runs on set to This computer writes the agent's key file first, as **Connect agent** does.
+- In a folder share, the inline review of an agent's proposal shows its diff again.
+- Suffixed SSH keys (`id_ed25519_work`, `id_rsa_github`) are hidden from agents, as the default ignore list says.
+
 ## 0.1.0 (2026-11-30)
 
 First public release.

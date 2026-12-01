@@ -10,6 +10,7 @@ import { ShareModal } from "./ui/share-modal";
 import { StatusBar } from "./ui/status-bar";
 import { JoinModal, MultiplayerSettingTab } from "./ui/settings";
 import { AgentPill, pauseAllToast } from "./ui/agents-ui";
+import { ownedAgentRooms } from "./agents";
 import { installShield } from "./shield-obsidian";
 import { proposalsExtension } from "./proposals";
 import { spellBidi } from "./shared/shield";
@@ -65,9 +66,9 @@ export default class MultiplayerPlugin extends Plugin {
       id: "pause-all-agents",
       name: "Pause all agents",
       checkCallback: (checking) => {
-        const room = this.ownerAgentRoom();
-        if (!room) return false;
-        if (!checking) void pauseAllToast(this.ctrl, room);
+        const rooms = this.ownerAgentRooms();
+        if (!rooms.length) return false;
+        if (!checking) void pauseAllToast(this.ctrl, rooms);
         return true;
       },
     });
@@ -111,12 +112,9 @@ export default class MultiplayerPlugin extends Plugin {
     await this.ctrl?.dispose();
   }
 
-  /** the room of the active note when this device owns it and it holds an agent */
-  private ownerAgentRoom(): string | null {
-    const f = this.app.workspace.getActiveFile();
-    const rec = f ? this.ctrl.recordFor(f.path) : null;
-    const rooms = rec ? [rec.room_id_b64u] : this.settings.shares.map((s) => s.room_id_b64u);
-    return rooms.find((r) => this.ctrl.handle(r)?.role === 4 && this.ctrl.agentCount(r) > 0) ?? null;
+  /** every share this device owns that holds an agent (Pause all agents pauses them all) */
+  private ownerAgentRooms(): string[] {
+    return ownedAgentRooms(this.settings.shares.map((s) => s.room_id_b64u), (r) => this.ctrl.handle(r)?.role, (r) => this.ctrl.agentCount(r));
   }
 
   /** palette `Accept all from <agent>` / `Reject all from <agent>`, one pair per Propose agent this device can decide for */

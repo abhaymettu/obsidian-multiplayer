@@ -93,13 +93,23 @@ export function expiryText(expiresAtS: number, nowMs: number): string {
   return `${Math.round(left / 86400)}d`;
 }
 
+/** the rollback result's count line: "1 file", "2 files", then Revoked when it revoked first */
+export function rollbackCounts(res: { docs: number; revoked?: boolean; orphans?: unknown[]; tainted?: unknown[] }): string[] {
+  const n = (k: number, one: string) => `${k} ${k === 1 ? one : `${one}s`}`;
+  const out = [n(res.docs, "file")];
+  if (res.revoked) out.push("Revoked");
+  out.push(n(res.orphans?.length ?? 0, "orphan"), `${res.tainted?.length ?? 0} tainted`);
+  return out;
+}
+
 export interface Activity { path?: string; online: boolean; lastOpAt?: number; lastSeenAt?: number }
 
 export function activityText(a: Pick<PolicyAgent, "effective">, p: Pick<PolicyView, "all_agents">, act: Activity, now: number): string {
   if (isPaused(a, p)) return "Paused";
-  if (!act.online) return "Offline";
   const file = act.path ? spellBidi(act.path.replace(/^\//, "").split("/").pop() ?? "") : undefined;
+  // an agent without presence (a one-shot CLI edit) that just wrote is writing, not offline
   if (act.lastOpAt != null && now - act.lastOpAt < WRITING_WINDOW_MS && file) return `Writing ${file}`;
+  if (!act.online) return "Offline";
   if (file) return `Reading ${file}`;
   const idle = act.lastOpAt != null ? Math.floor((now - act.lastOpAt) / 60000) : 0;
   return `Idle ${Math.max(1, idle)} min`;
@@ -161,6 +171,18 @@ export function rollbackFromSeq(window: (typeof ROLLBACK_WINDOWS)[number], opLog
 export function slugify(name: string): string {
   const s = name.normalize("NFKD").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
   return s || "agent";
+}
+
+/** Copy command (C27): on This computer the key file is written first, as Connect agent does, and the command names the
+ *  alias stored (it can differ from the slug); `write` is absent where no key file can be written (mobile). */
+export function copyCommandFor(client: Client, runsOn: "This computer" | "Elsewhere", m: { alias: string; key: string; stored?: string }, write?: (alias: string, key: string) => string): string {
+  if (runsOn === "This computer" && write) m.stored ??= write(m.alias, m.key);
+  return clientCommand(client, m.stored ?? m.alias, runsOn);
+}
+
+/** Pause all agents (palette, owner only): every share this device owns that holds an agent (C15) */
+export function ownedAgentRooms(rooms: readonly string[], role: (room: string) => number | undefined, agentCount: (room: string) => number): string[] {
+  return rooms.filter((r) => role(r) === 4 && agentCount(r) > 0);
 }
 
 /** Client setup line (4.4): references the stored alias or key file, never key text (4.2). */

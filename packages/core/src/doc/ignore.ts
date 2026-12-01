@@ -11,7 +11,8 @@ export const DEFAULT_IGNORES = [
 const HIDDEN_DIRS = new Set([".obsidian", ".git", ".trash", ".ssh", ".aws", ".gnupg"]);
 const SECRET_NAMES = new Set([".npmrc", ".netrc", "_netrc", ".pgpass", ".git-credentials", "credentials", "credentials.json"]);
 const SECRET_EXTS = [".pem", ".key", ".p12", ".pfx", ".kdbx"];
-const SSH_KEY = /^id_(rsa|dsa|ecdsa|ed25519)(_sk)?(\.pub)?$/;
+// id_rsa*, id_dsa*, id_ecdsa*, id_ed25519*: suffixed keys (id_ed25519_work) and backups too (C38)
+const SSH_KEY = /^id_(rsa|dsa|ecdsa|ed25519)/;
 
 export function ignoredByDefault(rel: string): boolean {
   const segs = rel.normalize("NFC").split("/");

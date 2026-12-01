@@ -234,8 +234,8 @@ export class ShareModal extends Modal {
       meta.createDiv({ cls: "obmp-person-name", text: spellBidi(p.name || "Guest") });
       meta.createDiv({ cls: "obmp-person-sub", text: p.agent ? "Agent" : p.path ? spellBidi(p.path) : "Here now" });
       if (this.handle.role === 4) {
-        const b = row.createEl("button", { text: "Revoke", cls: "obmp-revoke", attr: { "aria-label": `Revoke ${p.name || "guest"}` } });
-        b.addEventListener("click", () => void this.revoke(p.capIdB64u, p.name || "Guest"));
+        const b = row.createEl("button", { text: "Revoke", cls: "obmp-revoke", attr: { "aria-label": `Revoke ${spellBidi(p.name || "guest")}` } });
+        b.addEventListener("click", () => void this.revoke(p.capIdB64u, spellBidi(p.name || "Guest")));
       }
     }
     renderAgentRows(el, this.app, this.ctrl, room);

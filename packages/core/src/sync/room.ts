@@ -1,6 +1,7 @@
 // Room client: SPEC 4.4 (outbox, liveness), 5.6 (handshake, plans), 5.7 (client op order), 5.8 (chain, equivocation),
 // 5.9 (presence), 5.10 (epoch records), 5.11 (checkpoints, election, attestation), 5.14 (stamps), 5.19 (cert cache).
 import { LoroDoc, decodeImportBlobMeta } from "loro-crdt";
+import { metaSpans } from "../doc/inspect.js";
 import { scratchDoc, scratchScope } from "../doc/scratch.js";
 import type { ClockPort, RandomPort, Socket, StorePort, TransportPort } from "../ports.js";
 import * as W from "../wire/index.js";
@@ -21,7 +22,7 @@ export interface Me { capId: Uint8Array; seed: Uint8Array; kxPriv: Uint8Array; c
 /** a WRITE or ADMIN cap held by a person: agent caps never author checkpoints or fork reports (E-A3) */
 export const personWriter = (c: CapInfo): boolean => { if (c.role < 3) return false; try { return !C.isAgent(c.certs[0]!); } catch { return false; } };
 export interface CapInfo { capId: Uint8Array; role: number; pub: Uint8Array; kxPub: Uint8Array; chain: Uint8Array[]; certs: W.CapCert[] }
-export interface Applied { docId: Uint8Array; kind: number; update: Uint8Array; capId: Uint8Array | null; seq: bigint; checkpoint: boolean; /** an entry this device had already applied before a restart (seq <= stored HWM): our own ops come back here */ replay?: boolean; /** hex SHA-256 of the sequenced entry (the quarantine key) */ opHash?: string; /** delivered before SYNC_DONE (catch-up): the engine may batch it */ catchup?: boolean; /** decodeImportBlobMeta(update).partialEndVersionVector, already decoded by the room */ endVV?: Map<string, number>; /** the author's verified chain (import rules, 2.4) */ author?: CapInfo; /** E-A9 B14: with `hooks.judges`, the engine calls this once it accepts the entry; confirmed_vv advances only then */ confirm?: () => void }
+export interface Applied { docId: Uint8Array; kind: number; update: Uint8Array; capId: Uint8Array | null; seq: bigint; checkpoint: boolean; /** an entry this device had already applied before a restart (seq <= stored HWM): our own ops come back here */ replay?: boolean; /** hex SHA-256 of the sequenced entry (the quarantine key) */ opHash?: string; /** delivered before SYNC_DONE (catch-up): the engine may batch it */ catchup?: boolean; /** decodeImportBlobMeta(update).partialEndVersionVector, already decoded by the room */ endVV?: Map<string, number>; /** headerSpans(update), from the same decode */ spans?: Array<{ peer: bigint; from: number; to: number }>; /** the author's verified chain (import rules, 2.4) */ author?: CapInfo; /** E-A9 B14: with `hooks.judges`, the engine calls this once it accepts the entry; confirmed_vv advances only then */ confirm?: () => void }
 export interface PresenceRx { capId: Uint8Array; plain: W.PresencePlain; role: number }
 export interface RoomHooks {
   apply(a: Applied): void | Promise<void>;
@@ -58,8 +59,9 @@ export interface RoomOptions {
   mutant?: { noSponsorCascade?: boolean; agentCheckpointQuorum?: boolean };
 }
 type State = "live" | "catching-up" | "offline" | "detached";
-interface Pending { opId: Uint8Array; ftype: number; plain: Uint8Array; stored?: boolean; /** handed to a socket at least once, or loaded from the store (it may have been) */ everSent?: boolean }
-interface Sent { body: Uint8Array; ftype: number; epoch: number; retry?: boolean }
+interface Pending { opId: Uint8Array; ftype: number; plain: Uint8Array; stored?: boolean; /** handed to a socket at least once, or loaded from the store (it may have been) */ everSent?: boolean;
+  /** in memory only: the Loro update's partial start/end version vectors when known at submit (a local commit) */ meta?: { start: Map<string, number>; end: Map<string, number> } }
+interface Sent { body: Uint8Array; ftype: number; epoch: number; retry?: boolean; /** sha256(body), from buildOp */ opHash?: Uint8Array }
 
 const kh = (b: Uint8Array) => hex(b);
 const isInvalidState = (e: unknown) => (e as { name?: string })?.name === "InvalidStateError";
@@ -178,12 +180,12 @@ export class RoomClient {
   }
 
   /** revoked set and active checkpoint, so an offline cold boot keeps ADR-08 and the 5.8 fingerprint (design-gate R3, R4) */
-  private lastRState = "";
+  private lastRState: Uint8Array | null = null;
   private async saveRState() {
     const rev = [...this.revoked].map(([k, q]) => cat(unhex(k), u64(q)));
     const b = cat(u32(rev.length), ...rev, this.activeCkpt, Uint8Array.of(this.activeCkptStatus), u64(this.coversSeq), this.coversChainHash);
-    const k = hex(C.sha256(b)); if (k === this.lastRState) return; this.lastRState = k;
-    await this.storeOp(() => this.o.store.put("rstate", this.roomB64u, b)).catch(() => { this.lastRState = ""; });
+    if (this.lastRState && eq(b, this.lastRState)) return; this.lastRState = b;   // every OP_ACK lands here: compare, no hash
+    await this.storeOp(() => this.o.store.put("rstate", this.roomB64u, b)).catch(() => { this.lastRState = null; });
   }
   private loadRState(b: Uint8Array) {
     try {
@@ -233,8 +235,11 @@ export class RoomClient {
     this.o.transport.open(url).then((s) => {
       if (this.stopped || this.suspended) { s.close(1000); return; }
       this.sock = s; this.plan = 1; this.ckptPhase = null;
-      s.onMessage((f) => { this.touch(); void this.enqueue(() => this.onFrame(f)); });
-      s.onClose(() => { if (this.sock === s) { this.sock = null; this.clearTimers(); this.dropInflight("socket closed"); if (this.state !== "detached") { this.state = "offline"; this.o.hooks.status(); } this.scheduleReconnect(); } });
+      s.onMessage((f) => {
+        this.touch(); this.framesQueued++;
+        void this.enqueue(async () => { this.framesQueued--; try { await this.onFrame(f); } finally { if (this.liveRunOpen && this.framesQueued === 0) await this.closeLiveRun(); } });
+      });
+      s.onClose(() => { if (this.liveRunOpen) void this.enqueue(() => this.liveRunOpen ? this.closeLiveRun() : undefined); if (this.sock === s) { this.sock = null; this.clearTimers(); this.dropInflight("socket closed"); if (this.state !== "detached") { this.state = "offline"; this.o.hooks.status(); } this.scheduleReconnect(); } });
       this.touch();
     }, () => { this.o.hooks.unreachable?.(); this.scheduleReconnect(); });
   }
@@ -314,7 +319,13 @@ export class RoomClient {
       }
       case W.FT.SYNC_CHECKPOINT: { await this.onSyncCheckpoint(f); return this.saveRState(); }
       case W.FT.OP_BATCH: { try { for (const e of W.decodeOpBatch(f.body)) { await this.onEntry(e); if ((this.state as State) === "detached") return; } } finally { this.o.hooks.flush?.(); } await this.afterBatch(); return; }
-      case W.FT.OP_FANOUT: { this.checkHeaderEpoch(f.epoch); await this.onEntry(W.decodeSeqEntry(f.body)); await this.afterBatch(); return; }
+      case W.FT.OP_FANOUT: {
+        this.checkHeaderEpoch(f.epoch); await this.onEntry(W.decodeSeqEntry(f.body));
+        // KILL-12: while more frames wait behind this one, the engine keeps the entry in its batch; the run imports
+        // (and the HWM is saved) once the queue drains, so a flood costs one Loro import per run, not per entry
+        if (this.framesQueued > 0 && this.state === "live") { this.liveRunOpen = true; return; }
+        return this.closeLiveRun();
+      }
       case W.FT.SYNC_DONE: {
         const d = W.decodeSyncDone(f.body); this.gapAsk = null;
         if (d.headSeq < this.hwm.seq) return this.detach("ERR_RELAY_ROLLBACK", `relay head ${d.headSeq} below high-water mark ${this.hwm.seq}`);
@@ -430,6 +441,11 @@ export class RoomClient {
     if (held) { this.ownHold.delete(this.head.seq + 1n); }
   }
   private async afterBatch() { await this.saveHwm(); this.maybeElect(); }
+  /** frames delivered by the socket and not yet taken up by the queue */
+  private framesQueued = 0;
+  /** live OP_FANOUT entries handed to the engine since the last flush (the queue still held frames behind them) */
+  private liveRunOpen = false;
+  private async closeLiveRun() { this.liveRunOpen = false; this.o.hooks.flush?.(); await this.afterBatch(); }
 
   private async applyOp(e: W.SequencedEntry) {
     let op: W.ClientOpBody;
@@ -471,18 +487,19 @@ export class RoomClient {
     if ((e.entryType === W.FT.OP_DELTA && r.kind !== 1 && r.kind !== 2) || (e.entryType === W.FT.OP_COMMENT && r.kind !== 2) || (r.kind === 2 && r.docId.length === 16 && r.docId.subarray(0, 15).every((b) => b === 0) && r.docId[15]! <= 1)) {
       this.o.hooks.alert("ERR_UNAUTHORIZED_WRITER", `entry ${e.seq}: kind ${r.kind} not allowed here (G0b)`, op.capId); return;
     }
-    let endVV: Map<string, number> | undefined;
+    let endVV: Map<string, number> | undefined, spans: Array<{ peer: bigint; from: number; to: number }> | undefined;
     if (r.kind === 1) {
       if (r.update.length > W.OP_BODY_MAX) { this.quarantine(oh, op.capId, "update over 1,049,600 B"); return; }
       try {
         const m = decodeImportBlobMeta(r.update, false);
         if (m.changeNum > 1_000_000) { this.quarantine(oh, op.capId, `changeNum ${m.changeNum}`); return; }
         endVV = m.partialEndVersionVector.toJSON() as Map<string, number>;
+        spans = metaSpans(m);
         if (!this.o.hooks.judges) this.advanceConfirmed(r.docId, endVV, e.seq);
       } catch { this.quarantine(oh, op.capId, "update metadata undecodable"); return; }
     }
     const vv = endVV, confirm = this.o.hooks.judges && vv ? () => this.advanceConfirmed(r.docId, vv, e.seq) : undefined;
-    try { await this.o.hooks.apply({ docId: r.docId, kind: r.kind, update: r.update, capId: op.capId, seq: e.seq, checkpoint: false, replay: e.seq <= this.replayTo, opHash: oh, catchup: this.state === "catching-up", endVV, author: info, confirm }); }
+    try { await this.o.hooks.apply({ docId: r.docId, kind: r.kind, update: r.update, capId: op.capId, seq: e.seq, checkpoint: false, replay: e.seq <= this.replayTo, opHash: oh, catchup: this.state === "catching-up", endVV, spans, author: info, confirm }); }
     catch (err) { this.quarantine(oh, op.capId, `import failed: ${(err as Error).message}`); }
   }
   private advanceConfirmed(docId: Uint8Array, endVV: Map<string, number>, seq: bigint) {
@@ -590,9 +607,10 @@ export class RoomClient {
       for (const d of keys) if ((this.ownAckSeq.get(d) ?? -1n) < a.seq) this.ownAckSeq.set(d, a.seq);
     }
     if (a.seq === this.head.seq + 1n) {
-      const ch = C.chainHash(this.head.hash, a.seq, s.epoch, s.ftype, s.body);
+      const bodyHash = s.opHash ?? C.sha256(s.body);
+      const ch = C.chainHashOf(this.head.hash, a.seq, s.epoch, s.ftype, bodyHash);
       if (!eq(ch, a.chainHash)) return this.detach("ERR_RELAY_EQUIVOCATION", "OP_ACK chain hash does not recompute");
-      this.head = { seq: a.seq, hash: ch }; this.chainAt.set(a.seq, ch); { const oh = kh(C.sha256(s.body)); this.entryHashes.set(oh, a.seq); this.seqHash.set(a.seq, oh); }
+      this.head = { seq: a.seq, hash: ch }; this.chainAt.set(a.seq, ch); { const oh = kh(bodyHash); this.entryHashes.set(oh, a.seq); this.seqHash.set(a.seq, oh); }
       if (s.ftype === W.FT.EPOCH_ROTATE) { await this.applyRecord({ seq: a.seq, prevChainHash: zeros(32), chainHash: ch, tsMs: 0n, entryType: s.ftype, epoch: s.epoch, entry: s.body }); this.rotatedSinceCkpt = true; }
       else {
         this.tailBytes += s.body.length;
@@ -602,7 +620,8 @@ export class RoomClient {
         if (own && own.plain.length > 17 && own.plain[16] === 1) {
           // the header is decoded once here and handed to judgeOwn (its attribution ledger reads the same spans)
           let st: Map<string, number> | undefined, en: Map<string, number> | undefined;
-          try { const m = decodeImportBlobMeta(own.plain.subarray(17), false); st = m.partialStartVersionVector.toJSON() as Map<string, number>; en = m.partialEndVersionVector.toJSON() as Map<string, number>; } catch { /* not a Loro update: nothing to count */ }
+          if (own.meta) { st = own.meta.start; en = own.meta.end; }   // a local commit's span, known at submit
+          else try { const m = decodeImportBlobMeta(own.plain.subarray(17), false); st = m.partialStartVersionVector.toJSON() as Map<string, number>; en = m.partialEndVersionVector.toJSON() as Map<string, number>; } catch { /* not a Loro update: nothing to count */ }
           const spans = st && en ? [...en].flatMap(([p, e]) => { const f = st!.get(p) ?? 0; return e > f ? [{ peer: BigInt(p), from: f, to: e }] : []; }) : undefined;
           if ((!this.o.hooks.judgeOwn || this.o.hooks.judgeOwn(own.plain.subarray(0, 16), 1, own.plain.subarray(17), a.seq, spans)) && en) this.advanceConfirmed(own.plain.subarray(0, 16), en, a.seq);
         }
@@ -647,15 +666,15 @@ export class RoomClient {
   private submitting = new Set<Promise<unknown>>();
   /** Resolves when every op submitted so far is in StorePort (entry and outbox list). */
   async settled(): Promise<void> { while (this.submitting.size) await Promise.allSettled([...this.submitting]); }
-  submit(plain: Uint8Array, ftype: number = W.FT.OP_DELTA): Promise<Uint8Array> {
-    const p = this.submitInner(plain, ftype); this.submitting.add(p);
+  submit(plain: Uint8Array, ftype: number = W.FT.OP_DELTA, meta?: Pending["meta"]): Promise<Uint8Array> {
+    const p = this.submitInner(plain, ftype, meta); this.submitting.add(p);
     void p.then(() => this.submitting.delete(p), () => this.submitting.delete(p));
     return p;
   }
-  private async submitInner(plain: Uint8Array, ftype: number): Promise<Uint8Array> {
+  private async submitInner(plain: Uint8Array, ftype: number, meta?: Pending["meta"]): Promise<Uint8Array> {
     const opId = new Uint8Array(16); this.o.random.fill(opId);
     if (isZero(opId)) { const t = C.sha256(cat(plain, u64(BigInt(this.o.clock.now())), u32(this.outbox.length), u32(this.o.hedger.ctr))); opId.set(t.slice(0, 16)); }
-    const p: Pending = { opId, ftype, plain, stored: false };
+    const p: Pending = { opId, ftype, plain, stored: false, meta };
     this.outbox.push(p);
     await this.storeOp(() => this.o.store.put("outbox-e", this.entryKey(opId), cat(Uint8Array.of(ftype), plain)));
     p.stored = true;
@@ -726,7 +745,7 @@ export class RoomClient {
       this.opTok -= 1;
       if (prior && prior.epoch === this.curEpoch) { prior.retry = false; this.send(prior.ftype, prior.body, prior.epoch); continue; }
       const b = C.buildOp({ ftype: p.ftype, roomId: this.o.roomId, keys, authorSeed: this.o.me.seed, capId: this.o.me.capId, parents, opId: p.opId, plain: p.plain, hedger: this.o.hedger });
-      this.sent.set(kh(p.opId), { body: b.body, ftype: p.ftype, epoch: this.curEpoch }); p.everSent = true;
+      this.sent.set(kh(p.opId), { body: b.body, ftype: p.ftype, epoch: this.curEpoch, opHash: b.opHash }); p.everSent = true;
       this.send(p.ftype, b.body, this.curEpoch);
     }
   }
@@ -1028,6 +1047,9 @@ export class RoomClient {
   }
   private async attestWith(ckptId: Uint8Array, q: W.CheckpointHeader) {
     const keys = this.keys(q.epoch); if (!keys || this.confirmedApprox) return;
+    // entries the engine still holds in its import batch confirm only when it flushes: judge the confirmed state
+    // through covers_seq with them in (KILL-12 live batching)
+    this.o.hooks.flush?.();
     const docs = await this.fetchCheckpoint(q, keys);
     const atCovers = this.confirmedAt(q.coversSeq);
     const own = C.keyedStateDigest(keys.K_commit, this.fingerprintAt(q.coversSeq));

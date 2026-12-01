@@ -161,7 +161,8 @@ export function installShield(plugin: Plugin, app: App, ctrl: Controller): void 
   };
   const guard = (root: Element) => {
     if (mutant("noLivePreviewMediaShield")) return;
-    const held = new Set(neutralizeTree(root));
+    // C38: an element the user released with Load keeps its media when the observer sees it again
+    const held = new Set(neutralizeTree(root, (e) => released.has(e)));
     // elements the sanitizer hook already held arrive without a chip
     if (root.matches("[data-obmp-held]")) held.add(root);
     for (const e of Array.from(root.querySelectorAll("[data-obmp-held]"))) held.add(e);
@@ -261,18 +262,17 @@ export function installShield(plugin: Plugin, app: App, ctrl: Controller): void 
     for (const r of recs) {
       if (r.type === "attributes") {
         const t = r.target as Element;
-        if (t.getAttribute("data-obmp-held") == null && shieldedRoot(t)) guard(t);
+        if (t.getAttribute("data-obmp-held") == null && !released.has(t) && shieldedRoot(t)) guard(t);
         continue;
       }
       for (const n of Array.from(r.addedNodes)) {
         if (n.nodeType !== 1) continue;
         const e = n as Element;
         if (e.closest(".obmp-shield-slot, .obmp-shield-loaded")) continue;
-        if (shieldedRoot(e)) {
-          guard(e);
-          // C43: live canvas edits re-render card text; pills on every new node, never inside CodeMirror's own DOM
-          if (e.closest('.workspace-leaf-content[data-type="canvas"]') && !e.closest(".cm-editor")) pillifyBidi(e);
-        }
+        // C43: live canvas edits re-render card text; pills on every new node in a shared canvas (U4: shield on or
+        // off, as the layout-change pass), never inside CodeMirror's own DOM
+        if (e.closest('.workspace-leaf-content[data-type="canvas"]') && !e.closest(".cm-editor") && sharedRoot(e)) pillifyBidi(e);
+        if (shieldedRoot(e)) guard(e);
         // the sanitizer hook holds media for every open view; give it back outside shielded shares
         else if (e.closest(".workspace-leaf-content"))
           for (const h of [e, ...Array.from(e.querySelectorAll("[data-obmp-held]"))]) if (h.getAttribute("data-obmp-held") != null) restoreHeld(h);

@@ -269,7 +269,7 @@ export class Controller {
       else if (p.name) names.set(p.capIdB64u, p.name);
     }
     for (const c of this.ownCaps(room)) names.set(c, this.host.settings.displayName || "You");
-    for (const [cap, t] of this.lastOpAt) if (!activity.has(cap)) activity.set(cap, { online: false, lastOpAt: t });
+    for (const [cap, t] of this.lastOpAt) if (!activity.has(cap)) activity.set(cap, { online: false, lastOpAt: t, path: this.opLog.get(cap)?.at(-1)?.path });
     return rowModels({ policy: this.policy(room), handleRole: h?.role ?? 1, minted: this.minted(room), readOnlyKeys: this.readOnlyKeys(room), ownCaps: this.ownCaps(room), names, activity, now: Date.now() });
   }
   async addAgent(room: string, f: { name: string; mode: AgentMode; expiry: ExpiryLabel; runsOn: "This computer" | "Elsewhere"; client: Client }): Promise<{ key: AgentKey; command: string; alias: string }> {

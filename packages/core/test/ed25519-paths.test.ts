@@ -18,6 +18,20 @@ describe("Ed25519 native and noble paths agree", () => {
   it("node:crypto is available here, so the native path is the one the suite runs", () => {
     expect(C.useNativeEd25519(true)).toBe(true);
   });
+  it("KILL-12: a first verify under each of 40 new author keys on the native path builds no noble tables (< 400 ms)", () => {
+    expect(C.useNativeEd25519(true)).toBe(true);
+    const keys = Array.from({ length: 40 }, () => rnd(32)), msg = rnd(64);
+    const sigs = keys.map((k) => C.edSign(k, msg)), pubs = keys.map((k) => C.edPub(k));
+    const t0 = performance.now();
+    for (let i = 0; i < keys.length; i++) expect(C.edVerify(pubs[i]!, msg, sigs[i]!)).toBe(true);
+    const ms = performance.now() - t0;
+    // a window-8 precompute is about 70 ms per key: a swarm of new peers stalled the receiver for seconds
+    expect(ms).toBeLessThan(400);
+    // the noble path still verifies the same keys (its tables are built there, on first use)
+    C.useNativeEd25519(false);
+    for (let i = 0; i < 3; i++) expect(C.edVerify(pubs[i]!, msg, sigs[i]!)).toBe(true);
+    C.useNativeEd25519(true);
+  });
   it("sign bytes are identical and both paths verify both outputs", () => {
     for (let i = 0; i < 64; i++) {
       const seed = rnd(32), msg = rnd(i * 7), pub = C.edPub(seed);

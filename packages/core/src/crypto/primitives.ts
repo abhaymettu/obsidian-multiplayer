@@ -4,13 +4,36 @@ import { sha256 as nsha256, sha512 } from "@noble/hashes/sha2.js";
 import { hmac } from "@noble/hashes/hmac.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { blake3 as nblake3 } from "@noble/hashes/blake3.js";
-import { xchacha20poly1305 } from "@noble/ciphers/chacha.js";
+import { hchacha, xchacha20poly1305 } from "@noble/ciphers/chacha.js";
 import { A, cat, isZero } from "../util/bytes.js";
 
-export const sha256 = (b: Uint8Array): Uint8Array => nsha256(b);
-export const HMAC = (k: Uint8Array, ...m: Uint8Array[]): Uint8Array => hmac(nsha256, k, cat(...m));
-export const HKDF = (ikm: Uint8Array, salt: Uint8Array, info: string | Uint8Array): Uint8Array =>
-  hkdf(nsha256, ikm, salt, typeof info === "string" ? A(info) : info, 32);
+/**
+ * Native SHA-256, HMAC-SHA256 and ChaCha20-Poly1305 where the host has Node's crypto (Node, Electron with Node
+ * integration): every op seals and hashes, and OpenSSL is 2x to 3x faster than the JS path. Each native path is
+ * checked against noble at module load on fixed inputs and is used only when the bytes match; browsers and plain
+ * Workers use noble.
+ */
+type NodeHash = { update(b: Uint8Array): NodeHash; digest(): Uint8Array };
+type NodeAead = { setAAD(b: Uint8Array, o: { plaintextLength: number }): void; update(b: Uint8Array): Uint8Array; final(): Uint8Array; getAuthTag(): Uint8Array; setAuthTag(t: Uint8Array): void };
+type NodeSym = { createHash(a: string): NodeHash; createHmac(a: string, k: Uint8Array): NodeHash; createCipheriv(a: string, k: Uint8Array, iv: Uint8Array, o: { authTagLength: number }): NodeAead; createDecipheriv(a: string, k: Uint8Array, iv: Uint8Array, o: { authTagLength: number }): NodeAead };
+const nodeSym: NodeSym | null = (() => {
+  try { const p = (globalThis as { process?: { getBuiltinModule?: (n: string) => unknown } }).process; return (p?.getBuiltinModule?.("node:crypto") as NodeSym | undefined) ?? null; } catch { return null; }
+})();
+const own = (b: Uint8Array): Uint8Array => new Uint8Array(b);   // fresh, exactly-sized buffer (Node may hand back a pooled view)
+const nSha = (b: Uint8Array): Uint8Array => own(nodeSym!.createHash("sha256").update(b).digest());
+function nHmac(k: Uint8Array, m: Uint8Array[]): Uint8Array { const h = nodeSym!.createHmac("sha256", k); for (const x of m) h.update(x); return own(h.digest()); }
+const jHmac = (k: Uint8Array, m: Uint8Array[]): Uint8Array => hmac(nsha256, k, m.length === 1 ? m[0] : cat(...m));
+/** HKDF-SHA256 (RFC 5869) with a 32-byte output: one extract, one expand block. */
+const nHkdf = (ikm: Uint8Array, salt: Uint8Array, info: Uint8Array): Uint8Array =>
+  nHmac(nHmac(salt.length ? salt : new Uint8Array(32), [ikm]), [info, Uint8Array.of(1)]);
+let nativeSym = false;
+
+export const sha256 = (b: Uint8Array): Uint8Array => (nativeSym ? nSha(b) : nsha256(b));
+export const HMAC = (k: Uint8Array, ...m: Uint8Array[]): Uint8Array => (nativeSym ? nHmac(k, m) : jHmac(k, m));
+export function HKDF(ikm: Uint8Array, salt: Uint8Array, info: string | Uint8Array): Uint8Array {
+  const i = typeof info === "string" ? A(info) : info;
+  return nativeSym ? nHkdf(ikm, salt, i) : hkdf(nsha256, ikm, salt, i, 32);
+}
 export const blake3 = (b: Uint8Array, key?: Uint8Array): Uint8Array => (key ? nblake3(b, { key }) : nblake3(b));
 export const H128 = (b: Uint8Array): Uint8Array => nblake3(b).slice(0, 16);
 /** H64 (5.14): u64 big-endian from BLAKE3-256(x)[0..8], top bit cleared. */
@@ -25,11 +48,67 @@ export class CryptoError extends Error {
   constructor(alert: string, msg: string) { super(`${alert}: ${msg}`); this.alert = alert; }
 }
 
-export const aeadSeal = (k: Uint8Array, nonce: Uint8Array, aad: Uint8Array, pt: Uint8Array): Uint8Array => xchacha20poly1305(k, nonce, aad).encrypt(pt);
+/** HChaCha20 (draft-irtf-cfrg-xchacha 2.2) through noble's permutation core: key and nonce[0..16] as little-endian words. */
+const SIGMA = new Uint32Array([0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]);
+function hchacha20(k: Uint8Array, n16: Uint8Array): Uint8Array {
+  const w = new Uint32Array(20);   // key 0..8, nonce 8..12, out 12..20
+  const b = new Uint8Array(w.buffer); b.set(k, 0); b.set(n16, 32);
+  hchacha(SIGMA, w.subarray(0, 8), w.subarray(8, 12), w.subarray(12, 20));
+  const out = b.slice(48, 80); w.fill(0);
+  return out;
+}
+/** XChaCha20-Poly1305 = ChaCha20-Poly1305 (RFC 8439) under the HChaCha20 subkey, nonce 0^4 || nonce[16..24]; ct || tag. */
+function xParams(k: Uint8Array, nonce: Uint8Array): [Uint8Array, Uint8Array] {
+  if (k.length !== 32 || nonce.length !== 24) throw new Error("xchacha20poly1305: key 32, nonce 24");
+  const iv = new Uint8Array(12); iv.set(nonce.subarray(16, 24), 4);
+  return [hchacha20(k, nonce.subarray(0, 16)), iv];
+}
+function nSeal(k: Uint8Array, nonce: Uint8Array, aad: Uint8Array, pt: Uint8Array): Uint8Array {
+  const [sk, iv] = xParams(k, nonce);
+  const c = nodeSym!.createCipheriv("chacha20-poly1305", sk, iv, { authTagLength: 16 }); sk.fill(0);
+  c.setAAD(aad, { plaintextLength: pt.length });
+  const a = c.update(pt), b = c.final(), t = c.getAuthTag();
+  const out = new Uint8Array(a.length + b.length + 16); out.set(a, 0); out.set(b, a.length); out.set(t, a.length + b.length);
+  return out;
+}
+function nOpen(k: Uint8Array, nonce: Uint8Array, aad: Uint8Array, ct: Uint8Array): Uint8Array {
+  if (ct.length < 16) throw new Error("short");
+  const [sk, iv] = xParams(k, nonce);
+  const d = nodeSym!.createDecipheriv("chacha20-poly1305", sk, iv, { authTagLength: 16 }); sk.fill(0);
+  const body = ct.subarray(0, ct.length - 16);
+  d.setAAD(aad, { plaintextLength: body.length }); d.setAuthTag(ct.subarray(ct.length - 16));
+  const a = d.update(body), b = d.final();   // final throws on a bad tag before any plaintext is returned
+  const out = new Uint8Array(a.length + b.length); out.set(a, 0); out.set(b, a.length);
+  return out;
+}
+export const aeadSeal = (k: Uint8Array, nonce: Uint8Array, aad: Uint8Array, pt: Uint8Array): Uint8Array =>
+  (nativeSym ? nSeal(k, nonce, aad, pt) : xchacha20poly1305(k, nonce, aad).encrypt(pt));
 export function aeadOpen(k: Uint8Array, nonce: Uint8Array, aad: Uint8Array, ct: Uint8Array): Uint8Array {
-  try { return xchacha20poly1305(k, nonce, aad).decrypt(ct); }
+  try { return nativeSym ? nOpen(k, nonce, aad, ct) : xchacha20poly1305(k, nonce, aad).decrypt(ct); }
   catch { throw new CryptoError("ERR_COMMIT_MISMATCH", "AEAD open failed"); }
 }
+const eqB = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((v, i) => v === b[i]);
+/** Native SHA-256, HMAC, HKDF and XChaCha20-Poly1305 must match noble byte for byte, tamper included, or noble stays on. */
+function nativeSymSelfTest(): boolean {
+  if (!nodeSym) return false;
+  try {
+    const k = Uint8Array.from({ length: 32 }, (_, i) => (i * 7 + 3) & 255), n = Uint8Array.from({ length: 24 }, (_, i) => (i * 13 + 1) & 255);
+    const aad = A("obre-selftest"), pt = Uint8Array.from({ length: 300 }, (_, i) => (i * 31) & 255), empty = new Uint8Array(0);
+    if (!eqB(nSha(pt), nsha256(pt)) || !eqB(nHmac(k, [aad, pt]), jHmac(k, [aad, pt]))) return false;
+    if (!eqB(nHkdf(pt, k, aad), hkdf(nsha256, pt, k, aad, 32)) || !eqB(nHkdf(pt, empty, aad), hkdf(nsha256, pt, empty, aad, 32))) return false;
+    for (const m of [pt, empty]) {
+      const ref = xchacha20poly1305(k, n, aad).encrypt(m);
+      if (!eqB(nSeal(k, n, aad, m), ref) || !eqB(nOpen(k, n, aad, ref), m)) return false;
+      const bad = ref.slice(); bad[bad.length - 1] ^= 1;
+      try { nOpen(k, n, aad, bad); return false; } catch { /* tamper rejected, as required */ }
+    }
+    return true;
+  } catch { return false; }
+}
+nativeSym = nativeSymSelfTest();
+/** Tests: force noble (false) or native where available and self-tested (true). Returns whether native is active. */
+export function useNativeSym(on: boolean): boolean { nativeSym = on && nativeSymSelfTest(); return nativeSym; }
+export const nativeSymOn = (): boolean => nativeSym;
 
 export const edPub = (seed: Uint8Array): Uint8Array => ed25519.getPublicKey(seed);
 /**
@@ -84,14 +163,15 @@ const leToBig = (b: Uint8Array): bigint => { let v = 0n; for (let i = b.length -
  * Strict Ed25519 predicate (SPEC 5.3 B12): S < L; R and A canonical (y < p); neither of small order;
  * cofactorless [S]B == R + [k]A. Rejects NEG-09, NEG-10, NEG-11.
  */
-// Decoded, checked (canonical y, not small order) public keys with precomputed tables; signers repeat per op.
-type PubEntry = { pt: InstanceType<typeof Point>; native?: unknown };
+// Decoded, checked (canonical y, not small order) public keys; signers repeat per op. The noble path builds the
+// window-8 tables on a key's first noble verify (about 70 ms each); the native path never needs them (KILL-12).
+type PubEntry = { pt: InstanceType<typeof Point>; tables?: boolean; native?: unknown };
 const pubCache = new Map<string, PubEntry | null>();
 function pubPoint(pub: Uint8Array): PubEntry | null {
   const k = String.fromCharCode(...pub);
   const hit = pubCache.get(k); if (hit !== undefined) { pubCache.delete(k); pubCache.set(k, hit); return hit; }
   let p: PubEntry | null = null;
-  try { if (canonicalY(pub)) { const q = Point.fromBytes(pub, false); if (!q.isSmallOrder()) p = { pt: q.precompute(8, false) }; } } catch { p = null; }
+  try { if (canonicalY(pub)) { const q = Point.fromBytes(pub, false); if (!q.isSmallOrder()) p = { pt: q }; } } catch { p = null; }
   pubCache.set(k, p); if (pubCache.size > 256) pubCache.delete(pubCache.keys().next().value!);
   return p;
 }
@@ -119,6 +199,7 @@ export function edVerify(pub: Uint8Array, msg: Uint8Array, sig: Uint8Array): boo
       Ae.native ??= nodeCrypto!.createPublicKey({ key: cat(SPKI_ED, pub), format: "der", type: "spki" });
       return nodeCrypto!.verify(null, msg, Ae.native, sig);
     }
+    if (!Ae.tables) { Ae.pt = Ae.pt.precompute(8, false); Ae.tables = true; }
     const Ap = Ae.pt;
     const Rp = Point.fromBytes(Rb, false);
     if (Rp.isSmallOrder()) return false;

@@ -346,7 +346,12 @@ export class NativeVaultBackend implements SyncBackend {
       const st = await this.jail.lstat(rel);
       if (!st) throw err("NOT_FOUND", `no such file: ${rel}`);
       const fh = await fsp.open(this.jail.abs(rel), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-      try { await fh.sync(); h.update(rel + "\0" + nativeVersion(new Uint8Array(await fh.readFile())) + "\n"); } finally { await fh.close(); }
+      try {
+        // U7: the same post-open compare as VaultJail.readFile: a file swapped in after the lstat is never hashed
+        const fst = await fh.stat({ bigint: true });
+        if (fst.ino !== st.ino || fst.dev !== st.dev) throw err("PATH_TRAVERSAL", `file changed under the jail check: ${rel}`);
+        await fh.sync(); h.update(rel + "\0" + nativeVersion(new Uint8Array(await fh.readFile())) + "\n");
+      } finally { await fh.close(); }
       if (st.mtimeNs > mt) mt = st.mtimeNs;
     }
     return { kind: "local", mtimeNs: mt, hash: h.digest("base64url") };

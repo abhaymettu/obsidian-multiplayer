@@ -1,5 +1,5 @@
 // Loro document set for one share (SPEC 4.2): file docs plus the index doc (doc id = 16 zero bytes).
-import { LoroDoc, LoroTree, UndoManager, decodeImportBlobMeta } from "loro-crdt";
+import { LoroDoc, LoroTree, UndoManager, decodeImportBlobMeta, type LoroText } from "loro-crdt";
 import type { DocId, Frontiers, TextDelta } from "../ports.js";
 import { OP_PLAIN_MAX } from "../crypto/obre1.js";
 import { cat, hex, unhex, zeros } from "../util/bytes.js";
@@ -41,17 +41,22 @@ export function diffToDeltas(diff: Array<{ insert?: string; delete?: number; ret
   }
   return out;
 }
-/** Apply CM6 changes (pre-change offsets) to a LoroText, end to start. */
-export function applyDeltas(doc: LoroDoc, deltas: TextDelta[]) {
-  const t = doc.getText("body");
-  for (const d of [...deltas].sort((a, b) => b.from - a.from)) {
+/** Apply CM6 changes (pre-change offsets) to a LoroText, end to start. `body` is the caller's handle on the doc's
+ *  "body" text when it holds one (a bound editor: no new WASM handle per keystroke). */
+export function applyDeltas(doc: LoroDoc, deltas: TextDelta[], body?: LoroText) {
+  const t = body ?? doc.getText("body");
+  for (const d of deltas.length === 1 ? deltas : [...deltas].sort((a, b) => b.from - a.from)) {
     if (d.to > d.from) t.delete(d.from, d.to - d.from);
     if (d.insert) t.insert(d.from, d.insert);
   }
 }
 
+/** The per-peer counter span of a local update (what decodeImportBlobMeta reads as partial start/end version vectors),
+ *  taken from Loro's pre-commit change meta so the ack path does not decode every keystroke's update again. */
+export interface LocalUpdateMeta { start: Map<string, number>; end: Map<string, number> }
 export interface DocSetHooks {
-  localUpdate(docId: DocId, update: Uint8Array): void; changed(docId: DocId, by: string): void;
+  /** `meta` is set for a whole local commit (not for a split part or an update imported from a fork). */
+  localUpdate(docId: DocId, update: Uint8Array, meta?: LocalUpdateMeta): void; changed(docId: DocId, by: string): void;
   /** A fresh stable peer id (4.2, 02 1.7), persisted by the caller. */
   mintPeer?(old: bigint): bigint;
   /** Runs one deferred import of a sequenced remote entry (a cold doc's pending update, imported at hydration or into a
@@ -334,14 +339,21 @@ export class DocSet {
   /** Local-update and change subscriptions of a hot doc. */
   private wire(e: Hot) {
     const doc = e.doc, id = e.id;
+    // the change a commit is about to add (peer, first counter, length); the local-update callback that follows it
+    // hands the span on when the oplog confirms it ends there
+    let pend: { peer: string; counter: number; len: number } | null = null;
+    const p = doc.subscribePreCommit((ev) => { const c = ev.changeMeta; pend = { peer: String(c.peer), counter: c.counter, len: c.length }; });
     const a = doc.subscribeLocalUpdates((u) => {
-      const own = vvOf(doc).get(String(this.peer)) ?? 0;
-      if (u.length <= UPDATE_MAX) this.hooks.localUpdate(id, u);
-      else for (const part of splitExport(doc, this.peer, e.last, own)) this.hooks.localUpdate(id, part);
+      const vv = vvOf(doc), own = vv.get(String(this.peer)) ?? 0;
+      const c = pend; pend = null;
+      if (u.length <= UPDATE_MAX) {
+        const meta = c && c.len > 0 && vv.get(c.peer) === c.counter + c.len ? { start: new Map([[c.peer, c.counter]]), end: new Map([[c.peer, c.counter + c.len]]) } : undefined;
+        this.hooks.localUpdate(id, u, meta);
+      } else for (const part of splitExport(doc, this.peer, e.last, own)) this.hooks.localUpdate(id, part);
       e.last = own;
     });
     const b = doc.subscribe((ev) => { if (ev.by !== "local") this.hooks.changed(id, this.localImport ? "localImport" : ev.by); });
-    e.unsub = () => { a(); b(); };
+    e.unsub = () => { p(); a(); b(); };
   }
   /** A checkpoint snapshot into a hot doc. Loro builds a full-state change event for every import into a doc that has
    *  ever been subscribed, unsubscribing does not stop it (2,550-node index: 0.5 ms fresh, 1,006 ms after subscribe
@@ -379,7 +391,7 @@ export class DocSet {
     queueMicrotask(() => this.hooks.changed(id, "import"));
     return true;
   }
-  importRemote(id: DocId, update: Uint8Array, own = false, opHashHex?: string) {
+  importRemote(id: DocId, update: Uint8Array, own = false, opHashHex?: string, endVV?: Map<string, number>) {
     const k = hex(id);
     const isNew = !this.docs.has(k) && !this.cold.has(k);
     // a doc first seen from remote starts cold: nothing reads it until disk, an editor or an agent asks (ADR-04)
@@ -387,7 +399,7 @@ export class DocSet {
     const c = this.cold.get(k);
     if (c) {
       // a cold doc imports nothing: check the bytes parse, keep them (flag byte: own) for hydration
-      decodeImportBlobMeta(update, false);
+      if (!endVV) decodeImportBlobMeta(update, false);   // the room parsed the header already when it passes endVV
       c.pend.push(packPend(update, own, opHashHex)); c.empty = false; c.used = ++this.tick;
       this.hooks.changed(id, "import");
       return false;
@@ -395,7 +407,7 @@ export class DocSet {
     const me = String(this.peer);
     let end = 0, mine = false;
     if (!own && this.hooks.mintPeer) {
-      try { const m = decodeImportBlobMeta(update, false).partialEndVersionVector.toJSON() as Map<string, number>; mine = m.has(me); end = m.get(me) ?? 0; } catch { end = 0; }
+      try { const m = endVV ?? (decodeImportBlobMeta(update, false).partialEndVersionVector.toJSON() as Map<string, number>); mine = m.has(me); end = m.get(me) ?? 0; } catch { end = 0; }
     }
     const doc = this.get(id);
     const before = vvOf(doc).get(me) ?? 0;
