@@ -40,7 +40,7 @@ export interface PolicyChange {
   all_agents?: "live" | "paused"; protected_extra?: string[]; settings?: Record<string, unknown>;   // ADMIN only
 }
 /** one accepted remote entry (attributed op stream, AINV-10) */
-export interface OpEvent { roomIdB64u: string; docIdB64u: string; path?: string; capIdB64u?: string; seq: number; agent: boolean; kind: 1 | 2; spans: Array<{ peer: string; from: number; to: number }> }
+export interface OpEvent { roomIdB64u: string; docIdB64u: string; path?: string; capIdB64u?: string; seq: number; /** relay sequencing time, ms (U1) */ tsMs?: number; agent: boolean; kind: 1 | 2; spans: Array<{ peer: string; from: number; to: number }> }
 export interface ProposalInfo { pidHex: string; base: Frontiers; fromCapB64u?: string;
   /** the file as accepting the proposal would leave it (its base plus the proposal, projected as read() does) */
   text?: string }
@@ -132,6 +132,7 @@ export interface ShareHandle {
   authorship?(path: string, from?: number, to?: number): Promise<AuthorRun[]>;   // who wrote each character (C42)
   quarantined?(): Promise<QuarantineInfo[]>;                         // entries not imported here (C46)
   diverged?(): Promise<Array<{ docIdB64u: string; path?: string }>>; // own acked entries the rules refused (C8)
+  readonly rootPath?: string;                                        // mount path; a note joined into a folder: <folder>/<name> (C5)
   rollbackCap(capId: Uint8Array, o: { fromSeq: number; toSeq?: number; revokeFirst?: boolean }): Promise<RollbackResult>;   // 3.7
 }
 export interface BoundDoc { local(tr: TextDelta[]): void; undo(): boolean; redo(): boolean; presence(p: PresenceIn): void; unbind(): void }

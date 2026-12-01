@@ -1,10 +1,11 @@
 // Plugin controller: owns the lazily created engine, the share records, the per-view bindings and the
 // presence and status state the UI shows. No work happens until a share is used (SPEC 8 mobile rule).
+import { reconcileRoots } from "./share-roots";
 import { type App, MarkdownView, Notice, Platform, TFile, type TAbstractFile, TFolder, editorLivePreviewField } from "obsidian";
 import { type Compartment, StateEffect } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import type { AgentKey, AgentMode, Alert, OpEvent, PolicyView, ProposalInfo, RollbackResult } from "@obsidian-mp/core";
-import { type Activity, type AgentRowModel, type Client, type ExpiryLabel, bulkDecidable, clientCommand, expirySeconds, rowModels, slugify, trustPresence, vaultPathFor, modeChange } from "./agents";
+import { type Activity, type AgentRowModel, type Client, type ExpiryLabel, bulkDecidable, clientCommand, expirySeconds, opTime, rowModels, slugify, trustPresence, vaultPathFor, modeChange } from "./agents";
 import { b64uDecode } from "./shared/b64u";
 import type { Engine, EngineEvent, PresencePeer, ShareHandle, ShareState } from "./api";
 import { createEngine } from "./engine-worker";
@@ -62,16 +63,18 @@ export class Controller {
   private opLogTimer: number | null = null;
   private saveOpLogSoon(): void {
     if (this.opLogTimer != null) return;
-    this.opLogTimer = window.setTimeout(() => {
-      this.opLogTimer = null;
-      const day = Date.now() - 86_400_000; // log pruning bounds rollback to 24 h after a checkpoint (3.7 limit 6)
-      const out: Record<string, Array<{ seq: number; at: number; path?: string }>> = {};
-      for (const [cap, log] of this.opLog) {
-        const keep = log.filter((o) => o.at >= day).slice(-2000);
-        if (keep.length) out[cap] = keep;
-      }
-      this.app.saveLocalStorage("obmp-oplog", out);
-    }, 5_000);
+    this.opLogTimer = window.setTimeout(() => this.flushOpLog(), 5_000);
+  }
+  private flushOpLog(): void {
+    if (this.opLogTimer != null) window.clearTimeout(this.opLogTimer);
+    this.opLogTimer = null;
+    const day = Date.now() - 86_400_000; // log pruning bounds rollback to 24 h after a checkpoint (3.7 limit 6)
+    const out: Record<string, Array<{ seq: number; at: number; path?: string }>> = {};
+    for (const [cap, log] of this.opLog) {
+      const keep = log.filter((o) => o.at >= day).slice(-2000);
+      if (keep.length) out[cap] = keep;
+    }
+    this.app.saveLocalStorage("obmp-oplog", out);
   }
   private opListeners = new Set<(op: OpEvent) => void>();
   private listeners = new Set<() => void>();
@@ -142,6 +145,7 @@ export class Controller {
   private onEvent(ev: EngineEvent): void {
     if (ev.type === "status") {
       this.status.set(ev.roomIdB64u, { state: ev.state, epoch: ev.epoch, headSeq: ev.headSeq });
+      this.followNoteRoots();
     } else if (ev.type === "presence") {
       const peers = trustPresence(ev.peers, this.policy(ev.roomIdB64u));
       this.peers.set(ev.roomIdB64u, peers);
@@ -160,8 +164,8 @@ export class Controller {
     } else if (ev.type === "op") {
       const op = ev.op;
       if (op.agent && op.capIdB64u) {
-        const t = Date.now();
-        this.lastOpAt.set(op.capIdB64u, t);
+        const t = opTime(op, Date.now());
+        this.lastOpAt.set(op.capIdB64u, Math.max(t, this.lastOpAt.get(op.capIdB64u) ?? 0));
         const log = this.opLog.get(op.capIdB64u) ?? [];
         log.push({ seq: op.seq, at: t, path: op.path });
         if (log.length > 4000) log.splice(0, log.length - 4000);
@@ -434,6 +438,15 @@ export class Controller {
     return h;
   }
 
+  /** C5: a note share joined into a folder is moved by the engine to <folder>/<name>.md at first sync; follow it */
+  private followNoteRoots(): void {
+    const next = reconcileRoots(this.host.settings.shares, (room) => this.handle(room)?.rootPath);
+    if (!next) return;
+    this.host.settings.shares = next;
+    void this.host.save();
+    this.rebindAll();
+  }
+
   /** 6.10 notice, once per share per session: from the DUAL_CHANNEL alert or our own Sync check. */
   showSyncNotice(room: string, fromAlert: boolean): void {
     if (this.syncNoticeShown.has(room)) return;
@@ -580,6 +593,7 @@ export class Controller {
   }
 
   async dispose(): Promise<void> {
+    if (this.opLogTimer != null) this.flushOpLog(); // U1: ops of the last 5 s survive a quit
     for (const [view, vb] of this.views) {
       vb.binding.destroy();
       if (view.dom.isConnected) view.dispatch({ effects: vb.compartment.reconfigure([]) });

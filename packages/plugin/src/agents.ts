@@ -159,6 +159,12 @@ export function rowModels(o: {
   });
 }
 
+/** U1: when an agent op happened, for the op log: the relay's sequencing time when the event carries it (caught-up
+ *  ops keep their own time), never later than now; else the arrival time */
+export function opTime(op: { tsMs?: number }, now: number): number {
+  return typeof op.tsMs === "number" && op.tsMs > 0 && op.tsMs <= now ? op.tsMs : now;
+}
+
 /** Rollback picker window to a `fromSeq` (3.7): seq of the first op from the cap at or after the window start. */
 export function rollbackFromSeq(window: (typeof ROLLBACK_WINDOWS)[number], opLog: ReadonlyArray<{ seq: number; at: number }>, now: number, customMin = 30): number {
   if (window === "Since key created") return 0;

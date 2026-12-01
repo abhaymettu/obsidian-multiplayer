@@ -12,6 +12,7 @@ import { csvDupKeys } from "../doc/csv.js";
 import { ScratchBag, withFork } from "../doc/scratch.js";
 import { buildRedeletes, buildRepair, contains, diskBatches, diskOnlyFrom, findDoubleImports, frToJson, fromLoroFr, toLoroFr, type Fr } from "./repair.js";
 import { vvAt, vvOf } from "../doc/vv.js";
+import { ignoredByDefault } from "../doc/ignore.js";
 
 /** projections of past versions kept per disk peer (LRU) */
 export const PROJ_CACHE = 32;
@@ -103,7 +104,13 @@ export class DiskPeer {
   abs(rel: string) {
     if (this.h.kind === "note") return this.h.rootPath;
     if (!this.h.mutant?.noPathJail && rel.split("/").some((g) => g === "" || g === "." || g === ".." || /[\\\u0000-\u001f\u007f]/.test(g))) throw new Error(`refused path outside the share root: ${JSON.stringify(rel)}`);
+    if (this.hidden(rel)) throw new Error(`refused default-ignored path: ${JSON.stringify(rel)}`);
     return `${this.h.rootPath}/${rel}`;
+  }
+  /** C32: a default-ignored path (.git/, .obsidian/, keys, .env*) in a folder share never reaches this disk: honest
+   *  clients never share one, so it came from a dishonest peer (a planted .git/hooks script runs on the next git call) */
+  hidden(rel: string): boolean {
+    return this.h.kind === "folder" && !this.h.mutant?.noPathJail && ignoredByDefault(rel);
   }
   rel(abs: string): string | null {
     if (this.h.kind === "note") return abs === this.h.rootPath ? abs.slice(abs.lastIndexOf("/") + 1) : null;
@@ -525,7 +532,7 @@ export class DiskPeer {
     if (this.detached) return;
     const x = this.r(id);
     if (x.state === "DETACHED" || x.state === "DRAFT" || x.state === "SETTLING" || x.state === "HOLD" || this.h.isBound(id)) return;
-    const rel = this.h.relOf(id); if (!rel) return;
+    const rel = this.h.relOf(id); if (!rel || this.hidden(rel)) return;
     const ref = this.h.blobRef(id); if (ref) return this.flushBlob(id, rel, ref, x);
     if (this.vvEmpty(id) && !this.h.mutant?.noMatGate) return;  // materialization gate (6.8 item 2)
     if (this.g0Hold(id, rel)) return;
@@ -777,6 +784,7 @@ export class DiskPeer {
     if (this.detached) return;
     const live = new Set<string>();
     for (const { rel, id } of this.h.treeFiles()) {
+      if (this.hidden(rel)) continue;   // C32: not live here, so a file moved into an ignored path leaves this disk
       live.add(hex(id)); this.wipeHeld.delete(hex(id));
       const sh = this.shadows.get(hex(id));
       if (sh && sh.path !== rel && !CANARY_RE.test(rel)) {
@@ -844,7 +852,7 @@ export class DiskPeer {
       }
       // files the tree has, the disk lacks: either never written (materialize) or deleted while closed
       const vanished: string[] = [];
-      for (const { rel, id } of this.h.treeFiles()) if (!seen.has(rel) && !CANARY_RE.test(rel)) { if (this.shadows.has(hex(id))) vanished.push(rel); else if (!this.vvEmpty(id)) { this.r(id).state = "BEHIND"; this.scheduleFlush(id); } }
+      for (const { rel, id } of this.h.treeFiles()) if (!seen.has(rel) && !CANARY_RE.test(rel) && !this.hidden(rel)) { if (this.shadows.has(hex(id))) vanished.push(rel); else if (!this.vvEmpty(id)) { this.r(id).state = "BEHIND"; this.scheduleFlush(id); } }
       // ADR-06: a share root that is missing (nothing listed under it while files were on disk) trips at any size
       if (this.h.kind === "folder" && vanished.length && !seen.size) { this.trip(`share root ${this.h.rootPath} is missing: ${vanished.length} files gone`); return; }
       for (const rel of vanished) { this.queueDelete(rel); if (this.detached) break; }

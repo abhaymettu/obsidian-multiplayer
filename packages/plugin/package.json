@@ -1,6 +1,6 @@
 {
   "name": "obsidian-multiplayer",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "description": "Live co-editing for Obsidian notes and folders, end-to-end encrypted.",

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.2 (2026-12-01)
+
+Bug fix. No interface changes.
+
+**Fixes**
+- A suggestion's gutter mark shows in Live Preview on a line inside a callout, a table or the properties, and its review opens beside that block.
+- The review of a suggestion in a long note shows the lines it changes, not the whole note removed and added again.
+- A shared note joined into a folder is saved as that folder's note under its own name, not as a file named after the folder.
+- Rollback's time windows count an agent's edits from when they happened, including edits that arrived while you were offline.
+- `obmp-agent mount-native` no longer streams checkbox, callout or property events from notes inside `.git`, `.obsidian` or other hidden folders.
+- A shared folder never writes files under `.git`, `.obsidian` or other hidden folders, or key and `.env` files, to your disk, even if another member's app put them in the share.
+
 ## 0.1.1 (2026-12-01)
 
 Performance and bug fixes. No interface changes.

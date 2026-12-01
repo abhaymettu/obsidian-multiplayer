@@ -22,7 +22,7 @@ export interface Me { capId: Uint8Array; seed: Uint8Array; kxPriv: Uint8Array; c
 /** a WRITE or ADMIN cap held by a person: agent caps never author checkpoints or fork reports (E-A3) */
 export const personWriter = (c: CapInfo): boolean => { if (c.role < 3) return false; try { return !C.isAgent(c.certs[0]!); } catch { return false; } };
 export interface CapInfo { capId: Uint8Array; role: number; pub: Uint8Array; kxPub: Uint8Array; chain: Uint8Array[]; certs: W.CapCert[] }
-export interface Applied { docId: Uint8Array; kind: number; update: Uint8Array; capId: Uint8Array | null; seq: bigint; checkpoint: boolean; /** an entry this device had already applied before a restart (seq <= stored HWM): our own ops come back here */ replay?: boolean; /** hex SHA-256 of the sequenced entry (the quarantine key) */ opHash?: string; /** delivered before SYNC_DONE (catch-up): the engine may batch it */ catchup?: boolean; /** decodeImportBlobMeta(update).partialEndVersionVector, already decoded by the room */ endVV?: Map<string, number>; /** headerSpans(update), from the same decode */ spans?: Array<{ peer: bigint; from: number; to: number }>; /** the author's verified chain (import rules, 2.4) */ author?: CapInfo; /** E-A9 B14: with `hooks.judges`, the engine calls this once it accepts the entry; confirmed_vv advances only then */ confirm?: () => void }
+export interface Applied { docId: Uint8Array; kind: number; update: Uint8Array; capId: Uint8Array | null; seq: bigint; checkpoint: boolean; /** an entry this device had already applied before a restart (seq <= stored HWM): our own ops come back here */ replay?: boolean; /** hex SHA-256 of the sequenced entry (the quarantine key) */ opHash?: string; /** delivered before SYNC_DONE (catch-up): the engine may batch it */ catchup?: boolean; /** decodeImportBlobMeta(update).partialEndVersionVector, already decoded by the room */ endVV?: Map<string, number>; /** headerSpans(update), from the same decode */ spans?: Array<{ peer: bigint; from: number; to: number }>; /** the author's verified chain (import rules, 2.4) */ author?: CapInfo; /** the relay's sequencing time of the entry (ms since epoch), when it carries one */ tsMs?: number; /** E-A9 B14: with `hooks.judges`, the engine calls this once it accepts the entry; confirmed_vv advances only then */ confirm?: () => void }
 export interface PresenceRx { capId: Uint8Array; plain: W.PresencePlain; role: number }
 export interface RoomHooks {
   apply(a: Applied): void | Promise<void>;
@@ -499,7 +499,7 @@ export class RoomClient {
       } catch { this.quarantine(oh, op.capId, "update metadata undecodable"); return; }
     }
     const vv = endVV, confirm = this.o.hooks.judges && vv ? () => this.advanceConfirmed(r.docId, vv, e.seq) : undefined;
-    try { await this.o.hooks.apply({ docId: r.docId, kind: r.kind, update: r.update, capId: op.capId, seq: e.seq, checkpoint: false, replay: e.seq <= this.replayTo, opHash: oh, catchup: this.state === "catching-up", endVV, spans, author: info, confirm }); }
+    try { await this.o.hooks.apply({ docId: r.docId, kind: r.kind, update: r.update, capId: op.capId, seq: e.seq, checkpoint: false, replay: e.seq <= this.replayTo, ...(e.tsMs > 0n ? { tsMs: Number(e.tsMs) } : {}), opHash: oh, catchup: this.state === "catching-up", endVV, spans, author: info, confirm }); }
     catch (err) { this.quarantine(oh, op.capId, `import failed: ${(err as Error).message}`); }
   }
   private advanceConfirmed(docId: Uint8Array, endVV: Map<string, number>, seq: bigint) {

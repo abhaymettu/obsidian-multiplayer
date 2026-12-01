@@ -187,6 +187,7 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
     private get s(): ShareSnap | undefined { return snaps.get(this.roomIdB64u); }
     get role(): Role { return (this.s?.role ?? 1) as Role; }
     get state(): ShareHandle["state"] { return this.s?.state ?? "offline"; }
+    get rootPath(): string | undefined { return this.s?.rootPath; }
     private async call<T>(m: string, ...a: unknown[]): Promise<T> { return (await rpcNow()).call<T>("call", this.roomIdB64u, m, a); }
     makeLink(role: 1 | 3) { return this.call<string>("makeLink", role); }
     invite(kx: Uint8Array, sign: Uint8Array, role: Role) { return this.call<Invite>("invite", kx, sign, role); }

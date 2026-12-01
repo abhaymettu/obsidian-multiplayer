@@ -50,8 +50,10 @@ export async function mountObre(b: SyncBackend, o: { once?: boolean; emit: (ev: 
 }
 
 /** Paths on the default ignore list (keys, .env, credentials) never reach the agent's event stream: an event for one is
- *  dropped, a rename onto one reads as a delete of the old path, and a rename off one as a create. */
+ *  dropped (steer events from a note under .git/ or .obsidian/ too, design-gate C34/C35), a rename onto one reads as a
+ *  delete of the old path, and a rename off one as a create. */
 export function unignored(ev: BackendEvent): BackendEvent | null {
+  if (ev.type === "steer") return ignoredByDefault(ev.path) ? null : ev;
   if (ev.type !== "file") return ev;
   if (!ignoredByDefault(ev.path)) return ev.op === "rename" && ev.oldPath && ignoredByDefault(ev.oldPath) ? { ...ev, op: "create", oldPath: undefined } : ev;
   if (ev.op === "rename" && ev.oldPath && !ignoredByDefault(ev.oldPath)) return { ...ev, op: "delete", path: ev.oldPath, oldPath: undefined };

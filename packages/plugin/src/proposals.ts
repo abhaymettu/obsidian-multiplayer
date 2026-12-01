@@ -2,74 +2,62 @@
 // click opens an inline panel with Accept and Reject. Accept re-authors under this person's peer (core 2.7).
 import { editorInfoField, Notice } from "obsidian";
 import { type Extension, RangeSet, StateEffect, StateField } from "@codemirror/state";
-import { Decoration, type DecorationSet, EditorView, GutterMarker, gutter, WidgetType } from "@codemirror/view";
+import { BlockType, Decoration, type DecorationSet, EditorView, GutterMarker, gutter, WidgetType } from "@codemirror/view";
 import { type PendingProposal, pendingFor } from "./proposals-pending";
+import { firstChangedLine, lineDiff } from "./proposals-diff";
+
+export { firstChangedLine, lineDiff };
 import type { Controller } from "./controller";
 import { shapeSvg } from "./shared/presence";
 import { spellBidi } from "./shared/shield";
 
 
 const setPending = StateEffect.define<PendingProposal[]>();
-const setOpen = StateEffect.define<string | null>();
+/** open one proposal's review at `at`, the start of the line block its mark sits on; null closes it */
+const setOpen = StateEffect.define<{ pid: string; at: number } | null>();
 
 interface PState {
   list: PendingProposal[];
   open: string | null;
+  /** where the open review sits: the mark's line block (a Live Preview widget may cover the changed line) */
+  at: number | null;
 }
 
 const pField = StateField.define<PState>({
-  create: () => ({ list: [], open: null }),
+  create: () => ({ list: [], open: null, at: null }),
   update(v, tr) {
-    let out = v;
+    let out = v.at != null && tr.docChanged ? { ...v, at: tr.changes.mapPos(v.at) } : v;
     for (const e of tr.effects) {
-      if (e.is(setPending)) out = { list: e.value, open: e.value.some((p) => p.pidHex === out.open) ? out.open : null };
-      else if (e.is(setOpen)) out = { ...out, open: e.value };
+      if (e.is(setPending)) out = e.value.some((p) => p.pidHex === out.open) ? { ...out, list: e.value } : { list: e.value, open: null, at: null };
+      else if (e.is(setOpen)) out = { ...out, open: e.value?.pid ?? null, at: e.value?.at ?? null };
     }
     return out;
   },
 });
 
-/** first changed line of `next` against `cur` (1-based), for anchoring the marker; 1 without text */
-export function firstChangedLine(cur: string, next: string | undefined): number {
-  if (next == null) return 1;
-  const a = cur.split("\n");
-  const b = next.split("\n");
-  let i = 0;
-  while (i < a.length && i < b.length && a[i] === b[i]) i++;
-  return Math.min(i + 1, Math.max(1, a.length));
-}
-
-/** line diff (LCS) for the inline review, capped so a huge proposal never stalls a frame (L7) */
-export function lineDiff(cur: string, next: string): Array<{ op: " " | "-" | "+"; text: string }> {
-  const a = cur.split("\n");
-  const b = next.split("\n");
-  if (a.length * b.length > 250_000) return [...a.map((t) => ({ op: "-" as const, text: t })), ...b.map((t) => ({ op: "+" as const, text: t }))];
-  const n = a.length;
-  const m = b.length;
-  const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
-  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) dp[i]![j] = a[i] === b[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
-  const out: Array<{ op: " " | "-" | "+"; text: string }> = [];
-  let i = 0;
-  let j = 0;
-  while (i < n && j < m) {
-    if (a[i] === b[j]) {
-      out.push({ op: " ", text: a[i]! });
-      i++;
-      j++;
-    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) out.push({ op: "-", text: a[i++]! });
-    else out.push({ op: "+", text: b[j++]! });
-  }
-  while (i < n) out.push({ op: "-", text: a[i++]! });
-  while (j < m) out.push({ op: "+", text: b[j++]! });
-  return out;
+/**
+ * Where a mark for the change at `pos` can show: the start of the line block that holds it (a gutter draws one row per
+ * block and only markers at its start; Live Preview draws callouts and tables as widgets over several lines). A block
+ * with no height and no text (Obsidian's frontmatter, drawn by the properties panel outside the editor) hands the
+ * mark to the next block.
+ */
+export function markAt(view: EditorView, pos: number): number {
+  const len = view.state.doc.length;
+  let b = view.lineBlockAt(pos);
+  const shows = (x: typeof b) => x.height > 0 || x.type === BlockType.Text || (Array.isArray(x.type) && x.type.some((t) => t.type === BlockType.Text));
+  while (!shows(b) && b.to < len) b = view.lineBlockAt(b.to + 1);
+  return shows(b) ? b.from : view.lineBlockAt(pos).from;
 }
 
 class ProposalMarker extends GutterMarker {
-  constructor(readonly p: PendingProposal) {
+  constructor(
+    readonly p: PendingProposal,
+    readonly at: number,
+  ) {
     super();
   }
   override eq(o: GutterMarker): boolean {
-    return o instanceof ProposalMarker && o.p.pidHex === this.p.pidHex;
+    return o instanceof ProposalMarker && o.p.pidHex === this.p.pidHex && o.at === this.at;
   }
   override toDOM(view: EditorView): Node {
     const b = document.createElement("button");
@@ -82,7 +70,7 @@ class ProposalMarker extends GutterMarker {
       e.preventDefault();
       e.stopPropagation();
       const open = view.state.field(pField).open;
-      view.dispatch({ effects: setOpen.of(open === this.p.pidHex ? null : this.p.pidHex) });
+      view.dispatch({ effects: setOpen.of(open === this.p.pidHex ? null : { pid: this.p.pidHex, at: this.at }) });
     });
     return b;
   }
@@ -191,13 +179,14 @@ export function proposalsExtension(ctrl: Controller): { extension: Extension; di
       const seen = new Set<number>();
       const out = [];
       for (const r of ranges) {
-        if (seen.has(r.line)) continue; // one glyph per line; the panel lists the rest in order
-        seen.add(r.line);
-        out.push(new ProposalMarker(r.p).range(doc.line(r.line).from));
+        const at = markAt(view, doc.line(r.line).from);
+        if (seen.has(at)) continue; // one glyph per row; the panel lists the rest in order
+        seen.add(at);
+        out.push(new ProposalMarker(r.p, at).range(at));
       }
       return RangeSet.of(out);
     },
-    initialSpacer: () => new ProposalMarker({ pidHex: "", base: [], name: "", shape: 0 }),
+    initialSpacer: () => new ProposalMarker({ pidHex: "", base: [], name: "", shape: 0 }, 0),
   });
 
   const review = EditorView.decorations.compute([pField, "doc"], (state) => {
@@ -206,9 +195,9 @@ export function proposalsExtension(ctrl: Controller): { extension: Extension; di
     if (!p) return Decoration.none as DecorationSet;
     const cur = state.doc.toString();
     const path = state.field(editorInfoField, false)?.file?.path ?? "";
-    const line = state.doc.line(Math.min(state.doc.lines, firstChangedLine(cur, p.text)));
+    const at = st.at ?? state.doc.line(Math.min(state.doc.lines, firstChangedLine(cur, p.text))).from;
     return Decoration.set([
-      Decoration.widget({ widget: new ReviewWidget(p, cur, (q, accept) => decide(ctrl, path, q.pidHex, accept)), block: true, side: -1 }).range(line.from),
+      Decoration.widget({ widget: new ReviewWidget(p, cur, (q, accept) => decide(ctrl, path, q.pidHex, accept)), block: true, side: -1 }).range(Math.min(at, state.doc.length)),
     ]);
   });
 

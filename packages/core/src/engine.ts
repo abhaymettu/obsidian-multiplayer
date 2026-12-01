@@ -737,7 +737,17 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       if (meta.get("share_kind") === "note" && !this.rec.noteDocId) {
         const root = this.docs.tree().roots().find((n) => n.data.get("kind") === "file");
         const nid = root ? docIdOf(root.data.get("doc_id")) : null;
-        if (root && nid) { this.rec.noteDocId = nid; this.rec.kind = "note"; void saveRec(this.rec); }
+        if (root && nid) {
+          this.rec.noteDocId = nid; this.rec.kind = "note";
+          // design-gate C5: mounted under a folder (the plugin's Join dialog), the note goes inside it under its own
+          // name; the name comes from the sharer, so only one plain .md segment is taken
+          if (!/\.md$/i.test(this.rec.rootPath)) {
+            const nm = root.data.get("name");
+            const safe = typeof nm === "string" && /\.md$/i.test(nm) && nm !== ".md" && !/[\/\\\u0000-\u001f\u007f]/.test(nm) ? nm : "Shared note.md";
+            this.rec.rootPath = `${this.rec.rootPath.replace(/\/+$/, "")}/${safe}`;
+          }
+          void saveRec(this.rec);
+        }
       }
       if (this.rec.joined === false && (meta.get("share_kind") !== "note" || this.rec.noteDocId)) { this.rec.joined = true; void saveRec(this.rec); this.joinedNow(); }
       this.bootNow();
@@ -954,6 +964,8 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       return false;
     }
     get state(): ShareHandle["state"] { return this.room.state; }
+    /** the vault path the share is mounted at; a note share joined into a folder becomes <folder>/<name> at first sync (C5) */
+    get rootPath(): string { return this.rec.rootPath; }
     /** persist tick: 1 s, stretched so snapshot exports take at most 1/PERSIST_COST_FACTOR of the time (a flood of
      *  remote ops grows the snapshot; local ops are already durable in the outbox, remote ones refetch from the
      *  resume point) */
@@ -1290,7 +1302,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       for (const s of spans) this.ledger.push({ doc: d, peer: String(s.peer), from: s.from, to: s.to, cap, seq });
       this.saveLedgerSoon();
       if (eq(a.docId, POLICY_DOC_ID)) this.policyChanged();
-      if (listeners.op.size) emit({ type: "op", op: { roomIdB64u: this.roomIdB64u, docIdB64u: b64u(a.docId), path: this.pathForDoc(a.docId), capIdB64u: b64u(a.author.capId), seq, agent: C.isAgent(a.author.certs[0]!), kind: 1, spans: spans.map((s) => ({ peer: String(s.peer), from: s.from, to: s.to })) } });
+      if (listeners.op.size) emit({ type: "op", op: { roomIdB64u: this.roomIdB64u, docIdB64u: b64u(a.docId), path: this.pathForDoc(a.docId), capIdB64u: b64u(a.author.capId), seq, ...(a.tsMs ? { tsMs: a.tsMs } : {}), agent: C.isAgent(a.author.certs[0]!), kind: 1, spans: spans.map((s) => ({ peer: String(s.peer), from: s.from, to: s.to })) } });
     }
     // ---------- swarm governor counters (AINV-05, L5) ----------
     /** per doc, the run of consecutive sequenced entries by agent caps with no person's entry between */
