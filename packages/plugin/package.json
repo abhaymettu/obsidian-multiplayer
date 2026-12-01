@@ -1,0 +1,30 @@
+{
+  "name": "obsidian-multiplayer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Live co-editing for Obsidian notes and folders, end-to-end encrypted.",
+  "scripts": {
+    "build": "tsc --noEmit -p . && node esbuild.config.mjs production",
+    "dev": "node esbuild.config.mjs",
+    "release": "pnpm run build && node scripts/release.mjs",
+    "typecheck": "tsc --noEmit -p .",
+    "test": "node --import ./test/hooks.mjs --test --experimental-strip-types test/*.test.ts"
+  },
+  "dependencies": {
+    "@obsidian-mp/core": "workspace:*",
+    "@noble/hashes": "2.4.0",
+    "monkey-around": "3.0.0"
+  },
+  "devDependencies": {
+    "@codemirror/language": "6.13.1",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.2",
+    "@lezer/common": "1.5.7",
+    "@types/node": "^26.6.11",
+    "builtin-modules": "5.5.0",
+    "esbuild": "0.28.2",
+    "obsidian": "1.14.4",
+    "typescript": "~5.9.3"
+  }
+}

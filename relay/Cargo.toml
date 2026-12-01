@@ -1,0 +1,67 @@
+[package]
+name = "obre1-relay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "OBRE-1 v1 blind relay for Obsidian Multiplayer"
+
+[lib]
+name = "obre1_relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "obre1-relay"
+path = "src/main.rs"
+
+[features]
+# Test-only mutant switches for a spawned binary (AKILL 6.2); release builds leave it off.
+mutants = []
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+futures-util = "0.3"
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+ed25519-dalek = "2"
+curve25519-dalek = "4"
+sha2 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+tower-http = { version = "0.6", features = ["cors", "limit"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.2"
+hex = "0.4"
+tungstenite = { version = "0.29", default-features = false }
+bytes = "1"
+libc = "0.2"
+
+[dev-dependencies]
+chacha20poly1305 = "0.10"
+aes-gcm = "0.10"
+hkdf = "0.12"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+blake3 = "1"
+tokio-tungstenite = { version = "0.27", features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+tempfile = "3"
+libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+# Optimise dependencies (ed25519, sha2, websocket masking) in test builds so timing tests measure the relay.
+# The relay itself optimized in test builds too: dos_limits measures latency of the spawned binary.
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false

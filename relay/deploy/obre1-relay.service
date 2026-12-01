@@ -1,0 +1,24 @@
+[Unit]
+Description=obre1-relay: OBRE1 blind relay for Obsidian Multiplayer (127.0.0.1:8787, data ~/.local/state/obre1-relay)
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/obre1-relay --listen 127.0.0.1:8787 --data %h/.local/state/obre1-relay --public-origin https://mp-share.abhaymettu.com --storage-max 8G
+Restart=on-failure
+RestartSec=2
+# Day-1 isolation (public demo relay on a shared box): memory, CPU, threads and sockets are capped here,
+# disk by obre1-relay-guard.timer, idle rooms by obre1-room-ttl.timer.
+MemoryMax=512M
+MemoryHigh=448M
+MemorySwapMax=0
+CPUQuota=200%
+TasksMax=256
+LimitNOFILE=16384
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.local/state/obre1-relay
+UMask=0077
+Environment=OBRE1_LOG=info
+
+[Install]
+WantedBy=default.target

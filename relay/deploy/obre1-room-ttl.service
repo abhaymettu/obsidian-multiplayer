@@ -1,0 +1,8 @@
+[Unit]
+Description=obre1-room-ttl: back up the relay db, then delete demo rooms idle 14 days (relay stopped for the sweep)
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/systemctl --user stop obre1-relay.service
+ExecStart=/usr/bin/python3 -I %h/.local/bin/obre1-room-ttl.py --days 14
+ExecStopPost=/usr/bin/systemctl --user start obre1-relay.service

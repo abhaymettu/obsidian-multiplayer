@@ -1,0 +1,20 @@
+{
+  "name": "@obsidian-mp/kill-suite-e2e",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "playwright test --project=guest-chromium --project=guest-webkit",
+    "test:obsidian": "playwright test --project=obsidian",
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "@obsidian-mp/core": "workspace:*",
+    "@noble/hashes": "2.4.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "@types/node": "^26.6.11",
+    "typescript": "~5.9.3"
+  }
+}

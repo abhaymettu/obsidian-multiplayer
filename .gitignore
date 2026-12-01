@@ -1,0 +1,8 @@
+node_modules/
+dist/
+target/
+.design-gate/
+*.log
+coverage/
+*.tsbuildinfo
+.vitest-cache/

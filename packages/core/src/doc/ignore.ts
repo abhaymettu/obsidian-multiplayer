@@ -1,0 +1,26 @@
+// Safe defaults for a real vault (launch bar 4): app and history folders and secret-looking files never reach an
+// agent. obmp-agent hides them from list, grep and watch, refuses them on read and write (PROTECTED_PATH) and never
+// syncs them up from a mount folder; the plugin never puts them into a share, since every agent holds the room key.
+// Any path segment counts, so `sub/.git/config` and `notes/.env.local` are covered too.
+export const DEFAULT_IGNORES = [
+  ".obsidian/", ".git/", ".trash/", ".ssh/", ".aws/", ".gnupg/", ".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx",
+  "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", ".npmrc", ".netrc", "_netrc", ".pgpass", ".git-credentials",
+  "credentials", "credentials.json",
+] as const;
+
+const HIDDEN_DIRS = new Set([".obsidian", ".git", ".trash", ".ssh", ".aws", ".gnupg"]);
+const SECRET_NAMES = new Set([".npmrc", ".netrc", "_netrc", ".pgpass", ".git-credentials", "credentials", "credentials.json"]);
+const SECRET_EXTS = [".pem", ".key", ".p12", ".pfx", ".kdbx"];
+const SSH_KEY = /^id_(rsa|dsa|ecdsa|ed25519)(_sk)?(\.pub)?$/;
+
+export function ignoredByDefault(rel: string): boolean {
+  const segs = rel.normalize("NFC").split("/");
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i]!.toLowerCase();
+    if (HIDDEN_DIRS.has(s)) return true;
+    if (i === segs.length - 1) {
+      if (s.startsWith(".env") || SECRET_NAMES.has(s) || SSH_KEY.test(s) || SECRET_EXTS.some((x) => s.endsWith(x))) return true;
+    }
+  }
+  return false;
+}

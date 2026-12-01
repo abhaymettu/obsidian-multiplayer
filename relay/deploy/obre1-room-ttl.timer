@@ -1,0 +1,9 @@
+[Unit]
+Description=obre1-room-ttl daily at 03:40 local
+
+[Timer]
+OnCalendar=*-*-* 03:40:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

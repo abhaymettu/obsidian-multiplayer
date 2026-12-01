@@ -1,0 +1,6 @@
+target
+tests
+deploy
+*.md
+fly.toml
+railway.json

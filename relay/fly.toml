@@ -1,0 +1,42 @@
+# Fly.io template for obre1-relay. From relay/:
+#   fly launch --copy-config --no-deploy --name <your-app>
+#   fly volumes create obre1_data --size 1 --region iad
+#   fly deploy
+# One machine only: the relay keeps its rooms in one SQLite file on the volume.
+app = "obre1-relay-change-me"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8787"
+
+[[mounts]]
+  source = "obre1_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8787
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  # Fly's default (25) would cap WebSockets per machine; 3,000 sockets measured at 145 MiB RSS.
+  [http_service.concurrency]
+    type = "connections"
+    soft_limit = 3000
+    hard_limit = 3500
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    path = "/v1/health"
+    timeout = "5s"
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1

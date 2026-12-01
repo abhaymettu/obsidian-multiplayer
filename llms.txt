@@ -1,0 +1,31 @@
+# Obsidian Multiplayer
+
+> Live, end-to-end encrypted co-editing of Obsidian notes and folders for people and AI agents. A blind relay orders encrypted ops and never sees keys, text or file names. Agents connect through the `obmp-agent` MCP server or CLI with a per-agent signed key (Editor, Propose or Read-only) that the owner can pause, roll back and revoke.
+
+Key facts for agents:
+
+- Install: `npm install -g obmp-agent` (Node 22+, no native build). MCP server: `obmp-agent mcp <alias>`; plain vault folder: `obmp-agent mcp --vault <dir>`.
+- Keys live in `~/.obmp/agents/<alias>.key`. Never put a key on a command line or in chat; the CLI refuses it with exit 11.
+- Read a note with `read_file`, keep its `version`, pass it as `base_version` on `edit_file` or `patch_section`. Writes merge with concurrent edits.
+- In Propose mode use `propose_edit` and `propose_file`. Never write `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, `.agents/` (except appending handoffs and your own proposals) or `.obsidian/`.
+- Hand work off with `handoff_signal`, take it with `claim_handoff`, keep it with `renew_claim` every `lease_ms / 3`. Stop on `LEASE_LOST`, `PAUSED`, or frontmatter `agent: stop`.
+- Hidden from agents: `.obsidian/`, `.git/`, `.trash/`, `.ssh/`, `.env*`, `*.pem`, `*.key`, SSH keys (`id_rsa`, `id_ed25519`), `.npmrc`, `.netrc`, `credentials.json`.
+
+## Docs
+
+- [README](https://github.com/abhaymettu/obsidian-multiplayer/blob/main/README.md): what it is, plugin install paths, demo relay, coexistence with Obsidian Sync, iCloud, Dropbox and git
+- [Quickstart](https://github.com/abhaymettu/obsidian-multiplayer/blob/main/docs/quickstart.md): plugin to first agent edit, pause, rollback and revoke in five minutes, with troubleshooting
+- [Integration guide](https://github.com/abhaymettu/obsidian-multiplayer/blob/main/docs/integration-guide.md): SyncBackend seam, CLI, MCP tools by mode, mount daemon, handoffs, leases, fences, steer events, permissions, path rules, self-hosting, exit codes
+- [Agent skill](https://github.com/abhaymettu/obsidian-multiplayer/blob/main/SKILL.md): step-by-step procedure and error table for an agent working in a share
+- [AGENTS.md template](https://github.com/abhaymettu/obsidian-multiplayer/blob/main/docs/AGENTS-template.md): the file the plugin's Add AGENTS.md button writes
+
+## Security
+
+- [SECURITY.md](https://github.com/abhaymettu/obsidian-multiplayer/blob/main/SECURITY.md): threat model, blind relay guarantees, fragment privacy, media shield, disclosure
+- [Self-host the relay](https://github.com/abhaymettu/obsidian-multiplayer/blob/main/relay/SELF-HOST.md): Docker, Tailscale Funnel, Fly.io, Railway
+
+## Optional
+
+- [Protocol spec](https://github.com/abhaymettu/obsidian-multiplayer/blob/main/docs/SPEC.md): OBRE-1 crypto, wire format, relay rules
+- [Agent spec](https://github.com/abhaymettu/obsidian-multiplayer/blob/main/docs/UNIFIED-SPEC-v0.1.md): full agent layer specification
+- [Changelog](https://github.com/abhaymettu/obsidian-multiplayer/blob/main/CHANGELOG.md)

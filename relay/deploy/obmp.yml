@@ -1,0 +1,10 @@
+# Template for ~/.config/hearth-tunnels/obmp.yml (run by hearth-tunnel@obmp.service).
+# <TUNNEL_UUID>: the id `cloudflared tunnel create hearth-obmp` printed; the credentials json beside it is 0600.
+tunnel: <TUNNEL_UUID>
+credentials-file: <HOME>/.config/hearth-tunnels/hearth-obmp.json
+ingress:
+  - hostname: mp-relay.abhaymettu.com
+    service: http://127.0.0.1:8790
+  - hostname: mp-share.abhaymettu.com
+    service: http://127.0.0.1:8790
+  - service: http_status:404

@@ -1,0 +1,5 @@
+packages:
+  - "packages/*"
+  - "tests/kill-suite"
+  - "tests/kill-suite/e2e"
+  - "tests/kill-suite/agent"

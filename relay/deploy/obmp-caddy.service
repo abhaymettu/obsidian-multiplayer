@@ -1,0 +1,19 @@
+[Unit]
+Description=obmp-caddy: Caddy on 127.0.0.1:8790 for mp-share (guest files) and mp-relay (proxy to obre1-relay)
+After=network-online.target obre1-relay.service
+
+[Service]
+ExecStart=%h/.local/bin/caddy run --config %h/.config/systemd/user/obmp-caddy.Caddyfile --adapter caddyfile
+Restart=on-failure
+RestartSec=2
+MemoryMax=256M
+CPUQuota=100%
+TasksMax=128
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+# Caddy keeps nothing: admin, auto_https and persist_config are off; its instance id goes to the private /tmp.
+Environment=XDG_DATA_HOME=/tmp/caddy XDG_CONFIG_HOME=/tmp/caddy
+
+[Install]
+WantedBy=default.target

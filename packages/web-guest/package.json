@@ -1,0 +1,28 @@
+{
+  "name": "@obsidian-mp/web-guest",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit -p . && vite build && node scripts/sri.mjs",
+    "dev": "vite",
+    "typecheck": "tsc --noEmit -p .",
+    "test": "node -e \"process.exit(0)\""
+  },
+  "dependencies": {
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/lang-markdown": "6.5.3",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.2",
+    "@lezer/common": "1.5.7",
+    "@lezer/highlight": "1.2.5",
+    "@noble/hashes": "2.4.0",
+    "@obsidian-mp/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "~5.9.3",
+    "vite": "8.4.0"
+  }
+}

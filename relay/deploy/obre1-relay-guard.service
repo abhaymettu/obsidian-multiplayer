@@ -1,0 +1,6 @@
+[Unit]
+Description=obre1-relay-guard: cap the demo relay's disk use (flags read by Caddy, relay stopped past the hard cap)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/obre1-relay-guard

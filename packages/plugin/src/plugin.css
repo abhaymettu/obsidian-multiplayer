@@ -1,0 +1,353 @@
+/* Obsidian surfaces: share modal, status bar, notices. Uses Obsidian theme variables. */
+.obmp-share-modal {
+  --obmp-ease: cubic-bezier(0.23, 1, 0.32, 1);
+  width: min(400px, calc(100vw - 32px));
+}
+.obmp-share-modal .modal-title { font-size: var(--font-ui-large); font-weight: 600; letter-spacing: -0.01em; }
+.obmp-share-modal .modal-content,
+.obmp-view-people,
+.obmp-view-agent { display: flex; flex-direction: column; gap: 12px; }
+.obmp-share-status { margin-top: -8px; }
+
+.obmp-seg {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--background-modifier-hover);
+}
+.obmp-seg-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc(50% - 3px);
+  border-radius: 7px;
+  background: var(--background-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 0 0 0.5px var(--background-modifier-border);
+  transition: transform 200ms var(--obmp-ease);
+}
+.obmp-seg[data-value="3"] .obmp-seg-thumb { transform: translateX(100%); }
+.obmp-seg-opt {
+  position: relative;
+  z-index: 1;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  font-weight: 550;
+  cursor: pointer;
+  transition: color 150ms ease;
+}
+.obmp-seg-opt.is-active { color: var(--text-normal); }
+.obmp-seg-opt:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: -2px; border-radius: 7px; }
+
+.obmp-copy {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  width: 100%;
+  font-weight: 600;
+  transition: transform 140ms var(--obmp-ease);
+}
+.obmp-copy:active { transform: scale(0.97); }
+.obmp-copy-icon { display: inline-flex; }
+.obmp-copy-icon svg { width: 15px; height: 15px; }
+
+.obmp-share-status { color: var(--text-muted); font-size: var(--font-ui-smaller); text-align: center; }
+
+.obmp-people:empty { display: none; }
+.obmp-people {
+  display: flex;
+  flex-direction: column;
+  margin-top: 4px;
+  border-top: 1px solid var(--background-modifier-border);
+  padding-top: 6px;
+}
+.obmp-person { display: flex; align-items: center; gap: 10px; min-height: 40px; }
+.obmp-person + .obmp-person { border-top: 1px solid var(--background-modifier-border-hover, transparent); }
+.obmp-person-meta { flex: 1; min-width: 0; }
+.obmp-person-name { font-size: var(--font-ui-small); font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.obmp-person-sub { font-size: var(--font-ui-smaller); color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.obmp-link-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 16px;
+  color: var(--text-muted);
+}
+.obmp-link-icon svg { width: 14px; height: 14px; }
+.obmp-revoke,
+.obmp-rotate {
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  cursor: pointer;
+  transition: color 150ms ease, transform 140ms var(--obmp-ease);
+}
+.obmp-revoke:active,
+.obmp-rotate:active { transform: scale(0.97); }
+@media (hover: hover) and (pointer: fine) {
+  .obmp-revoke:hover { color: var(--text-error); }
+  .obmp-rotate:hover { color: var(--text-normal); }
+}
+.obmp-share-foot { display: flex; justify-content: flex-start; margin: 2px -8px -4px; }
+
+/* Status bar: text always carries the state; the dot is a secondary cue. */
+.obmp-statusbar { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.obmp-status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-faint); flex: none; }
+.obmp-statusbar[data-state="live"] .obmp-status-dot { background: var(--color-green); }
+.obmp-statusbar[data-state="catching-up"] .obmp-status-dot { background: var(--color-yellow); }
+.obmp-statusbar[data-state="offline"] .obmp-status-dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-muted); }
+.obmp-statusbar[data-state="detached"] .obmp-status-dot { border-radius: 1px; transform: rotate(45deg); background: var(--color-red); }
+.obmp-statusbar[data-state="detached"] .obmp-status-text { color: var(--text-error); }
+.obmp-status-peers { display: inline-flex; gap: 3px; margin-left: 2px; }
+.obmp-badge.obmp-mini { height: 14px; line-height: 14px; font-size: 9px; padding: 0 4px 0 3px; }
+.obmp-badge.obmp-mini .obmp-shape { width: 8px; height: 8px; }
+.obmp-more { color: var(--text-muted); font-size: var(--font-ui-smaller); }
+
+.obmp-reason-modal .obmp-fingerprint { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--background-secondary); }
+.obmp-fp-label { font-size: var(--font-ui-smaller); color: var(--text-muted); }
+.obmp-fp-words { font-family: var(--font-monospace); font-size: var(--font-ui-small); margin-top: 2px; }
+
+.obmp-notice-btn { margin-top: 8px; }
+.obmp-notice-row { display: flex; gap: 8px; margin-top: 8px; }
+.obmp-join-modal .obmp-wide { width: 100%; min-width: 240px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .obmp-seg-thumb,
+  .obmp-copy,
+  .obmp-revoke,
+  .obmp-rotate { transition: none; }
+}
+
+.obmp-badge.obmp-avatar { justify-content: center; min-width: 46px; height: 22px; line-height: 22px; border-radius: 6px; font-size: 11px; gap: 4px; padding: 0 6px; }
+.obmp-badge.obmp-avatar .obmp-shape { width: 10px; height: 10px; }
+
+/* ---------------------------------------------------------------- agents (UNIFIED-SPEC 4.5) */
+/* Calm by design: no pulse, no glow, one accent (Connect agent). Shape + text carry identity; colour is a third cue. */
+.obmp-tabs { margin-bottom: 2px; }
+.obmp-quiet,
+.obmp-add-agent,
+.obmp-add-agentsmd,
+.obmp-protected,
+.obmp-pause-all,
+.obmp-role-btn,
+.obmp-pause,
+.obmp-rollback {
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  cursor: pointer;
+  transition: color 150ms ease, transform 140ms var(--obmp-ease, ease);
+}
+.obmp-add-agent { color: var(--text-normal); }
+.obmp-add-agent:active,
+.obmp-pause-all:active,
+.obmp-role-btn:active,
+.obmp-pause:active,
+.obmp-rollback:active,
+.obmp-add-agentsmd:active,
+.obmp-protected:active { transform: scale(0.97); }
+@media (hover: hover) and (pointer: fine) {
+  .obmp-add-agent:hover,
+  .obmp-add-agentsmd:hover,
+  .obmp-protected:hover,
+  .obmp-pause-all:hover,
+  .obmp-role-btn:hover,
+  .obmp-pause:hover,
+  .obmp-rollback:hover { color: var(--text-normal); }
+}
+.obmp-role-btn::after { content: " ▾"; font-size: 0.8em; color: var(--text-faint); }
+
+.obmp-agent-form { display: flex; flex-direction: column; gap: 12px; }
+.obmp-field { display: flex; flex-direction: column; gap: 4px; }
+.obmp-field-label { font-size: var(--font-ui-smaller); font-weight: 550; color: var(--text-muted); }
+.obmp-input,
+.obmp-select { width: 100%; height: 32px; font-size: var(--font-ui-small); }
+.obmp-seg.obmp-seg-sm { display: flex; padding: 2px; border-radius: 8px; }
+.obmp-seg-sm .obmp-seg-opt {
+  flex: 1 1 0;
+  font-weight: 500;
+  min-width: 0;
+  height: 26px;
+  border-radius: 6px;
+  white-space: nowrap;
+  font-size: var(--font-ui-smaller);
+  transition: color 150ms ease, background-color 150ms ease;
+}
+.obmp-seg-sm .obmp-seg-opt.is-active {
+  font-weight: 600;
+  background: var(--background-primary) !important;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 0 0 0.5px var(--background-modifier-border) !important;
+}
+.obmp-agent-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 4px; }
+.obmp-agent-actions .obmp-connect { grid-column: 1 / -1; height: 36px; font-weight: 600; }
+.obmp-agent-actions button { height: 32px; transition: transform 140ms var(--obmp-ease, ease); }
+.obmp-agent-actions button:active { transform: scale(0.97); }
+.obmp-agent-status { margin-top: -4px; color: var(--text-muted); font-size: var(--font-ui-smaller); text-align: center; }
+
+/* agent row: glyph | name and sub; scoped controls on their own line so names never clip */
+.obmp-agent-row { display: grid; grid-template-columns: 24px minmax(0, 1fr); column-gap: 12px; align-items: start; padding: 8px 0 4px; }
+.obmp-agent-row > .obmp-agent-glyph { margin-top: 4px; }
+.obmp-agent-row[data-scope="viewer"] { padding-bottom: 8px; }
+.obmp-agent-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1.5px dashed var(--obmp-line);
+  color: var(--obmp-line);
+  background: transparent;
+}
+.obmp-agent-glyph .obmp-shape { width: 11px; height: 11px; fill: var(--obmp-line); }
+.obmp-ai-tag {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  vertical-align: 1px;
+}
+.obmp-via { color: var(--text-faint); font-weight: 400; }
+.obmp-agent-ctl { grid-column: 2; display: flex; flex-wrap: wrap; gap: 0 4px; margin: -4px 0 0 -8px; }
+.obmp-agent-ctl button { height: 28px; }
+.obmp-pause-all { align-self: flex-start; margin: 4px 0 0 -8px; }
+.obmp-pop-title { padding: 0 0 4px; font-size: var(--font-ui-smaller); font-weight: 600; color: var(--text-muted); }
+
+.obmp-agent-pill { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.obmp-pill-glyphs { display: inline-flex; gap: 2px; }
+.obmp-pill-glyphs .obmp-agent-glyph { width: 14px; height: 14px; border-radius: 4px; border-width: 1px; }
+.obmp-pill-glyphs .obmp-agent-glyph .obmp-shape { width: 8px; height: 8px; }
+.obmp-agent-pill[data-state="paused"] .obmp-pill-text { color: var(--text-muted); }
+.obmp-agent-popover {
+  position: fixed;
+  z-index: var(--layer-popover, 30);
+  max-height: min(420px, 70vh);
+  overflow: auto;
+  padding: 10px 12px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  box-shadow: var(--shadow-s, 0 4px 16px rgba(0, 0, 0, 0.12));
+  transform-origin: bottom right;
+  animation: obmp-pop-in 160ms var(--obmp-ease, ease) both;
+}
+.obmp-agent-popover .obmp-people { margin-top: 0; border-top: 0; padding-top: 0; }
+@keyframes obmp-pop-in { from { opacity: 0; transform: scale(0.97); } }
+
+.obmp-rollback-files { display: flex; flex-direction: column; gap: 2px; max-height: 180px; overflow: auto; margin: 8px 0; font-family: var(--font-monospace); font-size: var(--font-ui-smaller); }
+.obmp-rollback-out { display: flex; flex-direction: column; gap: 4px; color: var(--text-muted); font-size: var(--font-ui-smaller); }
+.obmp-rollback-counts { display: flex; gap: 12px; }
+.obmp-rollback-list summary { cursor: default; color: var(--text-normal); padding: 2px 0; }
+.obmp-rollback-list .obmp-rollback-file { padding-left: 12px; overflow-wrap: anywhere; }
+.obmp-rollback-revoke { display: flex; align-items: center; gap: 8px; margin: 8px 0 0; font-size: var(--font-ui-small); }
+.obmp-input-num { width: 96px; }
+.obmp-confirm-row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.obmp-toast { display: flex; flex-direction: column; gap: 8px; }
+.obmp-toast-row { display: flex; gap: 8px; }
+
+.obmp-share-foot { flex-wrap: wrap; align-items: center; gap: 0 4px; margin: 0 -8px; }
+.obmp-shield-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  padding: 0 8px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  cursor: pointer;
+}
+.obmp-shield-toggle input { margin: 0; }
+/* owner agent settings: own full-width row above Rotate keys / shield; same quiet weight as the footer */
+.obmp-agent-settings { display: flex; align-items: center; flex-basis: 100%; order: -1; min-height: 28px; border-bottom: 1px solid var(--background-modifier-border); margin-bottom: 2px; }
+
+/* AINV-08 shield chip: octagon icon + text + Load; text contrast uses theme text colours (>= 4.5:1). */
+.obmp-shield-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 2px 4px 2px 8px;
+  border-radius: 6px;
+  border: 1px dashed var(--text-muted);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-smaller);
+  line-height: 20px;
+  vertical-align: middle;
+}
+.obmp-shield-icon { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.4; }
+.obmp-shield-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.obmp-shield-load {
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 4px;
+  font-size: var(--font-ui-smaller);
+  cursor: pointer;
+}
+
+/* Proposals: gutter glyph in the agent's shape, inline review with Accept / Reject. */
+.obmp-proposal-gutter { min-width: 20px; }
+.obmp-proposal-gutter .cm-gutterElement { display: flex; align-items: center; justify-content: center; }
+.obmp-proposal-mark { width: 16px; height: 16px; padding: 0; border-radius: 4px; border-width: 1px; cursor: pointer; box-shadow: none !important; background: transparent !important; }
+.obmp-proposal-mark .obmp-shape { width: 8px; height: 8px; }
+.obmp-review {
+  margin: 4px 0 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-small);
+}
+.obmp-review-head { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.obmp-review-head .obmp-ai-tag { margin-right: 0; }
+.obmp-review-name { font-weight: 550; }
+.obmp-review-diff { margin: 0 -4px 8px; font-family: var(--font-monospace); font-size: var(--font-ui-smaller); white-space: pre-wrap; }
+.obmp-diff-line { padding: 0 4px; border-radius: 2px; }
+.obmp-diff-add { background: rgba(0, 158, 115, 0.14); }
+.obmp-diff-del { background: rgba(213, 94, 0, 0.12); text-decoration: line-through; text-decoration-color: var(--text-faint); }
+.obmp-diff-ctx { color: var(--text-muted); }
+.obmp-review-actions { display: flex; gap: 8px; }
+.obmp-review-compact { width: fit-content; max-width: 100%; padding: 8px 8px 8px 12px; }
+.obmp-review-compact .obmp-review-head { flex-wrap: wrap; gap: 8px; margin-bottom: 0; }
+.obmp-review-sub { color: var(--text-muted); }
+.obmp-review-compact .obmp-review-actions { margin-left: 12px; }
+.obmp-review-actions button { height: 28px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .obmp-agent-popover { animation: none; }
+  .obmp-add-agent,
+  .obmp-pause-all,
+  .obmp-role-btn,
+  .obmp-pause,
+  .obmp-rollback,
+  .obmp-agent-actions button { transition: none; }
+}
+
+/* calm: the proposals gutter takes no space until an agent suggests something */
+.cm-editor:not(.obmp-has-proposals) .cm-gutter.obmp-proposal-gutter { display: none !important; }

@@ -1,0 +1,121 @@
+/* Presence: Okabe-Ito colour + SVG shape + text, never colour alone (SPEC 8). Shared with the Web Guest. */
+.obmp-c0 { --obmp-c: #E69F00; --obmp-fg: #000; --obmp-sel: rgba(230, 159, 0, 0.25); --obmp-line: #B87F00; }
+.obmp-c1 { --obmp-c: #56B4E9; --obmp-fg: #000; --obmp-sel: rgba(86, 180, 233, 0.25); --obmp-line: #1A88C6; }
+.obmp-c2 { --obmp-c: #009E73; --obmp-fg: #000; --obmp-sel: rgba(0, 158, 115, 0.25); --obmp-line: #009E73; }
+.obmp-c3 { --obmp-c: #F0E442; --obmp-fg: #000; --obmp-sel: rgba(240, 228, 66, 0.25); --obmp-line: #8E850B; }
+.obmp-c4 { --obmp-c: #0072B2; --obmp-fg: #fff; --obmp-sel: rgba(0, 114, 178, 0.25); --obmp-line: #0072B2; }
+.obmp-c5 { --obmp-c: #D55E00; --obmp-fg: #000; --obmp-sel: rgba(213, 94, 0, 0.25); --obmp-line: #D55E00; }
+.obmp-c6 { --obmp-c: #CC79A7; --obmp-fg: #000; --obmp-sel: rgba(204, 121, 167, 0.25); --obmp-line: #CC79A7; }
+.obmp-c7 { --obmp-c: #000000; --obmp-fg: #fff; --obmp-sel: rgba(0, 0, 0, 0.25); --obmp-line: #000000; }
+/* --obmp-line: outlines and shapes drawn on the page (agent glyphs), 3:1 or more on the theme background. On light
+   themes orange, sky blue and yellow take a darker shade of the same hue; fills keep the Okabe-Ito colour. */
+.theme-dark .obmp-c0 { --obmp-line: #E69F00; }
+.theme-dark .obmp-c1 { --obmp-line: #56B4E9; }
+.theme-dark .obmp-c2 { --obmp-line: #009E73; }
+.theme-dark .obmp-c3 { --obmp-line: #F0E442; }
+.theme-dark .obmp-c4 { --obmp-line: #0072B2; }
+.theme-dark .obmp-c5 { --obmp-line: #D55E00; }
+.theme-dark .obmp-c6 { --obmp-line: #CC79A7; }
+.theme-dark .obmp-c7 { --obmp-c: #FFFFFF; --obmp-fg: #000; --obmp-sel: rgba(255, 255, 255, 0.25); --obmp-line: #FFFFFF; }
+
+.obmp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 16px;
+  padding: 0 5px 0 4px;
+  border-radius: 4px;
+  background: var(--obmp-c);
+  color: var(--obmp-fg);
+  font-family: var(--font-interface, system-ui, -apple-system, "Segoe UI", sans-serif);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  vertical-align: middle;
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.28);
+  user-select: none;
+}
+.theme-dark .obmp-badge { box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.22); }
+.obmp-badge .obmp-shape { width: 9px; height: 9px; flex: none; fill: currentColor; }
+.obmp-badge.obmp-agent { font-weight: 600; letter-spacing: 0; }
+.obmp-badge-text { display: inline-block; max-width: 18ch; overflow: hidden; text-overflow: ellipsis; }
+
+/* Caret: zero-width inline widget (C3) so line heights never change. */
+.obmp-caret {
+  position: relative;
+  pointer-events: none;
+}
+.obmp-caret::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: -0.12em;
+  bottom: -0.12em;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--obmp-c);
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.35);
+}
+.theme-dark .obmp-caret::before { box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.3); }
+.obmp-caret.obmp-clamped::before {
+  background: repeating-linear-gradient(to bottom, var(--obmp-c) 0 3px, transparent 3px 5px);
+}
+.obmp-caret-badge {
+  position: absolute;
+  left: -1px;
+  bottom: calc(100% + 0.08em);
+  border-bottom-left-radius: 0;
+  z-index: 3;
+  pointer-events: auto;
+}
+
+/* Selection: colour at 25% alpha plus a 1 px underline in the shape's dash pattern (inline image). */
+.obmp-sel {
+  background-color: var(--obmp-sel);
+  background-repeat: no-repeat;
+  background-size: 100% 1px;
+  background-position: 0 100%;
+}
+
+/* Held remote fence opener (Live Preview shield): shown, not parsed. */
+.obmp-ghost {
+  font-family: var(--font-monospace, ui-monospace, monospace);
+  font-size: 0.88em;
+  opacity: 0.5;
+  border-bottom: 1px dashed currentColor;
+}
+
+@media (prefers-contrast: more) {
+  .obmp-badge { box-shadow: 0 0 0 1px currentColor; }
+}
+.obmp-caret.obmp-flip .obmp-caret-badge {
+  left: auto;
+  right: -1px;
+  border-bottom-left-radius: 4px;
+  border-bottom-right-radius: 0;
+}
+
+/* Agents (4.1): caret and selection drawn with a 1 px dashed outline; people solid. Never pulses. */
+.obmp-caret.obmp-agent::before {
+  width: 0;
+  background: none;
+  box-shadow: none;
+  border-left: 2px dashed var(--obmp-c);
+}
+.obmp-sel.obmp-agent {
+  outline: 1px dashed var(--obmp-c);
+  outline-offset: -1px;
+}
+.obmp-bidi {
+  display: inline-block;
+  padding: 0 4px;
+  margin: 0 1px;
+  border-radius: 4px;
+  border: 1px solid currentColor;
+  font: 500 0.75em/1.4 var(--font-monospace, ui-monospace, monospace);
+  vertical-align: 0.1em;
+  opacity: 0.85;
+  unicode-bidi: isolate;
+}
