@@ -13,7 +13,7 @@ Version 0.2.2. Early, and these are its current limits.
 | Area | State today |
 |---|---|
 | Platform | Desktop only. No phone run is on record, so the manifest says `isDesktopOnly: true`. |
-| Community Plugins | Not in the directory. Install with BRAT or from the release files. |
+| Community Plugins | Listed at [community.obsidian.md/plugins/multiplayer](https://community.obsidian.md/plugins/multiplayer). BRAT and the release files also work. |
 | Version mix | 0.2 changes the op format. A 0.2 device and a 0.1.x device cannot share; update every device together. |
 | Obsidian Sync on a shared folder | Detected from Sync's own settings; the plugin turns on its stale-write guards for that folder and shows a notice. Excluding the folder from Sync is still the cleanest setup. |
 | Canvas and Bases | Synced as whole files inside a folder share, merged per card and per key. Not live. A `.base` keeps its comments and key order; a comment-only edit reaches other devices with the next value change. |
