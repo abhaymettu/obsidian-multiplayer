@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+**Fixes**
+- `obmp-agent` on a key: moving or deleting a note right after the agent creates it works. The engine writes the agent's new note to the mounted folder a moment later, so the move or delete found no file on disk and failed. It now waits for the file first.
+
 ## 0.2.2 (2026-12-02)
 
 **Fixes**

@@ -14,8 +14,13 @@ export async function obreAgent(o: { files?: Record<string, string>; slug?: stri
   const v = actor.vfs!;
   const backend = new ObreSyncBackend({
     engine: actor.engine, share: actor.share, root: actor.root, slug, name: slug, capIdB64u: key.capIdB64u, expiresAt: key.expiresAt, sponsor: "Alice",
-    mutant: o.mutant, drive: (p) => world.drive(p),
-    files: { async rename(a, b) { v.externalRename(actor.path(a), actor.path(b)); }, async trash(p) { v.externalDelete(actor.path(p)); } },
+    mutant: o.mutant, drive: (p) => world.drive(p), sleep: async (ms) => { await world.clock.advance(ms); await new Promise<void>((r) => setTimeout(r, ms)); },
+    files: {
+      // as a real folder's rename and trash: a missing file is ENOENT, never a silent no-op
+      async rename(a, b) { if (!v.files.has(v.key(actor.path(a)))) throw new Error(`ENOENT: rename ${a}`); v.externalRename(actor.path(a), actor.path(b)); },
+      async trash(p) { if (!v.files.has(v.key(actor.path(p)))) throw new Error(`ENOENT: trash ${p}`); v.externalDelete(actor.path(p)); },
+      exists: (p) => v.exists(actor.path(p)),
+    },
   });
   return { world, actor, backend, key };
 }

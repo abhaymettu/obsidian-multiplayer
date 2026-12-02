@@ -58,7 +58,7 @@ export async function openObre(o: { alias: string; key: string; home: string; sl
   const backend = new ObreSyncBackend({
     engine, share, root: ROOT, slug: o.slug, capIdB64u: b64u(leaf.capId), expiresAt: leaf.expiresAt, mutant: o.mutant,
     onDiverged: (detail) => { try { fs.writeFileSync(path.join(state, DIVERGED_MARK), detail + "\n", { mode: 0o600 }); } catch { /* the in-process refusal still holds */ } },
-    files: { rename: (a, b) => disk.rename(`${ROOT}/${a}`, `${ROOT}/${b}`), trash: (p) => disk.trash(`${ROOT}/${p}`) },
+    files: { rename: (a, b) => disk.rename(`${ROOT}/${a}`, `${ROOT}/${b}`), trash: (p) => disk.trash(`${ROOT}/${p}`), exists: (p) => disk.exists(`${ROOT}/${p}`) },
   });
   const close = backend.close.bind(backend);
   // leave only after every local change is sequenced (bounded), so a one-shot write is never stranded in the outbox

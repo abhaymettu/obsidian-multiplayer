@@ -25,7 +25,7 @@ const sameFr = (a: Frontiers, b: Frontiers) => obreVersion(a) === obreVersion(b)
 
 /** Disk operations of the mount folder the engine watches (NodeDiskPort in production): moves and deletes go through
  *  the disk so the engine's own watcher turns them into tree moves, exactly as a person's rename would. */
-export interface ObreFileOps { rename(from: Path, to: Path): Promise<void>; trash(p: Path): Promise<void> }
+export interface ObreFileOps { rename(from: Path, to: Path): Promise<void>; trash(p: Path): Promise<void>; exists(p: Path): Promise<boolean> }
 export interface ObreOptions {
   engine: Engine; share: ShareHandle; root: string; slug: string; name?: string; capIdB64u: string; expiresAt?: bigint; sponsor?: string;
   files?: ObreFileOps; mutant?: Mutants; now?: () => number;
@@ -33,6 +33,10 @@ export interface ObreOptions {
   shareKind?: "note" | "folder";
   /** runs an engine call to completion (tests: advance the fake clock); production: identity */
   drive?: <T>(p: Promise<T>) => Promise<T>;
+  /** one poll wait while a move or delete reaches the index; production: setTimeout. Tests pass fake-clock time plus real
+   *  time: the index needs both (watcher timers on the fake clock, real async work), and a real timer under drive() races
+   *  drive's fake-time budget */
+  sleep?: (ms: number) => Promise<void>;
   /** C8: an own acknowledged entry was refused by the room's rules (openObre marks the state folder for a rebuild) */
   onDiverged?: (detail: string) => void;
 }
@@ -225,15 +229,23 @@ export class ObreSyncBackend implements SyncBackend {
     return { status: "proposed", pid, version: obreVersion(fr) };
   }
 
+  private wait() { return this.o.sleep ? this.o.sleep(25) : this.d(new Promise<void>((r) => setTimeout(r, 25))); }
   private async untilFiles(ok: (f: string[]) => boolean, what: string) {
-    for (let i = 0; i < 200; i++) { if (ok(this.files())) return; await this.d(new Promise<void>((r) => setTimeout(r, 25))); }
+    for (let i = 0; i < 200; i++) { if (ok(this.files())) return; await this.wait(); }
     throw err("STALE_VERSION", `${what} did not reach the index`);
+  }
+  /** the engine writes the agent's own new note to the mounted folder on a debounce: a move or delete right after
+   *  write_file waits for it on disk (else the rename or trash meets ENOENT) */
+  private async onDisk(p: Path) {
+    for (let i = 0; i < 200; i++) { if (await this.o.files!.exists(p)) return; await this.wait(); }
+    throw err("STALE_VERSION", `${p} is not on disk yet; retry`);
   }
   async move(from: Path, to: Path): Promise<{ version: Version }> {
     this.live();
     if (!this.o.files) throw err("UNSUPPORTED", "move needs a mounted folder (obmp-agent mount)");
     if (!this.files().includes(from)) throw err("NOT_FOUND", `no such file: ${from}`);
     if (this.files().includes(to)) throw err("EXISTS", `target exists: ${to}`);
+    await this.onDisk(from);
     await this.o.files.rename(from, to);
     await this.untilFiles((f) => f.includes(to) && !f.includes(from), `move ${from}`);
     await this.d(this.o.share.awaitAck());
@@ -243,6 +255,7 @@ export class ObreSyncBackend implements SyncBackend {
     this.live();
     if (!this.o.files) throw err("UNSUPPORTED", "delete needs a mounted folder (obmp-agent mount)");
     if (!this.files().includes(p)) throw err("NOT_FOUND", `no such file: ${p}`);
+    await this.onDisk(p);
     await this.o.files.trash(p);
     await this.untilFiles((f) => !f.includes(p), `delete ${p}`);
     await this.d(this.o.share.awaitAck());
