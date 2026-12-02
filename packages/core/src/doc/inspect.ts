@@ -71,8 +71,34 @@ export function metaSpans(m: ReturnType<typeof decodeImportBlobMeta>): Array<{ p
 }
 
 const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
-const jsonSpan = (doc: LoroDoc, peer: bigint, counter: number, len: number) =>
-  JSON.stringify(doc.exportJsonInIdSpan({ peer: String(peer) as `${number}`, counter, length: len }));
+/** One peer's counter span as one record per counter: counter, container, the unit of content, lamport and deps.
+ *  Loro groups a peer's consecutive ops by how they arrived (local commits, live updates, batches): it merges changes,
+ *  and merges adjacent ops inside them (a typing run becomes one insert, a backspace run one delete with a negative
+ *  len). Two devices holding the same ops can therefore export them in different groupings. Split per counter, an
+ *  insert gives one record per character or value at pos + i, a delete one record per deleted element id (forward:
+ *  pos, start_id + i; backward: pos - i, the highest id first), and a unit inside a change depends on the counter
+ *  before it with the change's lamport plus its offset, which is what it was on its own. Other op kinds stay one
+ *  record. Change timestamps and messages are grouping, not op identity, and are left out. */
+type JsonOp = { counter: number; container: string; content: { type?: string; pos?: number; len?: number; start_id?: string; text?: string; value?: unknown[] } };
+type JsonChange = { id: string; deps: string[]; lamport: number; ops: JsonOp[] };
+const jsonSpan = (doc: LoroDoc, peer: bigint, counter: number, len: number) => {
+  const changes = doc.exportJsonInIdSpan({ peer: String(peer) as `${number}`, counter, length: len }) as unknown as JsonChange[];
+  const out: unknown[] = [];
+  for (const ch of changes) {
+    const start = Number(ch.id.slice(0, ch.id.indexOf("@")));
+    const unit = (c: number, body: unknown) => out.push([c, body, ch.lamport + (c - start), c === start ? ch.deps : [`${c - 1}@${peer}`]]);
+    for (const op of ch.ops) {
+      const k = op.content, pos = k.pos ?? 0;
+      if (k.type === "insert" && typeof k.text === "string") Array.from(k.text).forEach((t, i) => unit(op.counter + i, [op.container, "i", pos + i, t]));
+      else if (k.type === "insert" && Array.isArray(k.value)) k.value.forEach((v, i) => unit(op.counter + i, [op.container, "i", pos + i, v]));
+      else if (k.type === "delete" && typeof k.len === "number" && typeof k.start_id === "string") {
+        const at = k.start_id.indexOf("@"), sc = Number(k.start_id.slice(0, at)), sp = k.start_id.slice(at + 1), n = Math.abs(k.len);
+        for (let i = 0; i < n; i++) unit(op.counter + i, [op.container, "d", k.len < 0 ? pos - i : pos, `${k.len < 0 ? sc + n - 1 - i : sc + i}@${sp}`]);
+      } else unit(op.counter, [op.container, k]);
+    }
+  }
+  return JSON.stringify(out);
+};
 
 /** loro#793: when an incoming blob overlaps counter spans the accepted doc already holds, the overlapping
  *  changes must be the same changes. Exact redelivery is a byte comparison fast path. Otherwise the incoming
@@ -115,7 +141,12 @@ export function guardReusedOpIds(doc: LoroDoc, update: Uint8Array, decoded?: Ret
       const len = ov.to - ov.from;
       let before: string, incoming: string;
       if (((scratch.oplogVersion().toJSON() as Map<string, number>).get(String(ov.peer)) ?? 0) < ov.to) return `reused OpId overlap on peer ${ov.peer}: incoming span pending`;
-      try { before = jsonSpan(doc, ov.peer, ov.from, len); incoming = jsonSpan(scratch, ov.peer, ov.from, len); }
+      try {
+        // same grouping is the common case and equal change JSON is equal ops: split per counter only when it differs
+        const id = { peer: String(ov.peer) as `${number}`, counter: ov.from, length: len };
+        if (JSON.stringify(doc.exportJsonInIdSpan(id)) === JSON.stringify(scratch.exportJsonInIdSpan(id))) continue;
+        before = jsonSpan(doc, ov.peer, ov.from, len); incoming = jsonSpan(scratch, ov.peer, ov.from, len);
+      }
       catch { return `reused OpId overlap on peer ${ov.peer}: comparison unreadable`; }
       if (before !== incoming) return `reused OpId on peer ${ov.peer} at counter ${ov.from}`;
     }

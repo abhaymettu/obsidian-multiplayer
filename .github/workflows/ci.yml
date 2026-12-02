@@ -37,14 +37,12 @@ jobs:
         run: pnpm bench:scale
   relay:
     runs-on: ubuntu-latest
-    if: hashFiles('relay/Cargo.toml') != ''
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - run: cargo test --manifest-path relay/Cargo.toml
   e2e:
     runs-on: ubuntu-latest
-    if: hashFiles('tests/kill-suite/e2e/package.json') != ''
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
@@ -55,6 +53,11 @@ jobs:
           node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: relay binary for the guest e2e (OBRE1_RELAY_BIN default path)
+        run: cargo build --release --manifest-path relay/Cargo.toml
+      - name: web guest bundle for the guest e2e
+        run: pnpm --filter @obsidian-mp/web-guest build
       - run: pnpm --filter @obsidian-mp/kill-suite-e2e exec playwright install --with-deps
       - run: pnpm --filter @obsidian-mp/kill-suite-e2e test
   docs:

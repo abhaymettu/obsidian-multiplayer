@@ -106,7 +106,7 @@ export class McpServer {
         return {
           protocolVersion: typeof p.protocolVersion === "string" ? p.protocolVersion : "2025-06-18",
           capabilities: { tools: { listChanged: true }, resources: { subscribe: true, listChanged: true }, prompts: {}, logging: {} },
-          serverInfo: { name: SERVER_NAME, version: "0.2.0" }, instructions: INSTRUCTIONS,
+          serverInfo: { name: SERVER_NAME, version: "0.2.1" }, instructions: INSTRUCTIONS,
         };
       case "notifications/initialized": case "notifications/cancelled": return undefined;
       case "ping": return {};

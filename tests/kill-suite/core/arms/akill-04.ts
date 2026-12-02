@@ -55,6 +55,8 @@ export async function peerBound(mutant: Mutants = {}, o: { edits?: number; phone
     while (!done && Date.now() - t0 < maxRealMs) { await new Promise((r) => setTimeout(r, 10)); await w.clock.advance(20); }
     return p;
   };
+  const phoneAlerts: string[] = [];
+  phone?.on("alert", (e) => { const al = (e as { alert?: { code: string; detail?: string } }).alert; phoneAlerts.push(al ? `${al.code} ${String(al.detail ?? "").slice(0, 160)}` : JSON.stringify(e).slice(0, 200)); });
   const ps = phone ? await realDrive(phone.mountShare(await w.drive(w.alice.share.makeLink(3)), "phone/share")) : null;
   if (ps) await w.settle(1500);
   let phoneMax = 0;
@@ -81,13 +83,13 @@ export async function peerBound(mutant: Mutants = {}, o: { edits?: number; phone
   let phoneSame: boolean | null = null;
   if (ps) {
     const want = (await w.alice.share.read(w.alice.path("Spec.md"))).text; const t0 = Date.now();
-    do { phoneSame = (await realDrive(ps.read("phone/share/Spec.md"))).text === want; if (!phoneSame) { await new Promise((r) => setTimeout(r, 200)); await w.clock.advance(200); } } while (!phoneSame && Date.now() - t0 < 60000);
+    do { phoneSame = (await realDrive(ps.read("phone/share/Spec.md").catch(() => null)))?.text === want; if (!phoneSame) { await new Promise((r) => setTimeout(r, 200)); await w.clock.advance(200); } } while (!phoneSame && Date.now() - t0 < 60000);
     await phoneMem();
   }
   if (phone) await phone.dispose();
   const peers = (a: Actor) => (docOf(a, "Spec.md").oplogVersion().toJSON() as Map<string, number>).size;
   const specLoop = [w.alice, w.bob].reduce((s, a) => s + a.events.filter((e) => e.type === "alert" && (e as { alert: { code: string; detail: string } }).alert.code === "ERR_AGENT_LOOP").length, 0);
   return { edits: N, peers: [peers(w.alice), peers(w.bob), peers(ag)], processWasmMiB: +(wasmMax / 1048576).toFixed(2), wasmProbe: wasmMemoryBytes() !== null, loneAgentTrips: specLoop,
-    phoneWasmMiB: +(phoneMax / 1048576).toFixed(2), phoneSame,
+    phoneWasmMiB: +(phoneMax / 1048576).toFixed(2), phoneSame, phoneAlerts: phoneAlerts.slice(0, 5),
     same: (await w.alice.share.read(w.alice.path("Spec.md"))).text === (await w.bob.share.read(w.bob.path("Spec.md"))).text };
 }

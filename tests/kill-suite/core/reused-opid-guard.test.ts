@@ -80,4 +80,29 @@ describe("reused OpId guard, round 3", () => {
     expect(docs.get(id).getText("body").toString()).toBe("aaa");
     x.free(); y.free();
   });
+
+  // KILL-05 on CI (0.2.0): Loro groups one peer's consecutive ops into changes by how they arrived, so a device that took
+  // a history as live per-commit updates and a full update of that same history split it into different changes. The
+  // overlap holds the same operations; comparing per change called it a reused OpId and quarantined the note.
+  it("an honest overlap whose ops sit in other change boundaries is accepted", () => {
+    const a = new LoroDoc(); a.setPeerId(1n);
+    const parts: Uint8Array[] = [];
+    for (let i = 0; i < 3000; i++) { const v = a.oplogVersion(); const t = a.getText("body"); t.insert((i * 31) % (t.length + 1), "ab" + (i % 10)); a.commit(); parts.push(a.export({ mode: "update", from: v })); }
+    for (let r = 0; r < 40; r++) for (let i = 0; i < 6; i++) {                     // backspace runs, then forward-delete runs
+      const v = a.oplogVersion(), t = a.getText("body"), at = 100 + r * 97;
+      if (r % 2) t.delete(at - i, 1); else t.delete(at, 1);
+      a.commit(); parts.push(a.export({ mode: "update", from: v }));
+    }
+    const live = new LoroDoc(); for (const p of parts) live.import(p);
+    const batched = new LoroDoc(); for (let i = 0; i < parts.length; i += 7) batched.importBatch(parts.slice(i, i + 7));
+    a.getText("body").insert(0, "next"); a.commit();
+    const full = a.export({ mode: "update" });
+    expect(guardReusedOpIds(live, full)).toBeNull();
+    expect(guardReusedOpIds(batched, full)).toBeNull();
+    // negative control: the same history with one op changed at a held counter is still refused
+    const forged = new LoroDoc(); forged.setPeerId(1n);
+    for (let i = 0; i < 3000; i++) { const t = forged.getText("body"); t.insert((i * 31) % (t.length + 1), (i === 1500 ? "zz" : "ab") + (i % 10)); forged.commit(); }
+    expect(guardReusedOpIds(live, forged.export({ mode: "update" }))).toMatch(/reused OpId on peer 1/);
+    for (const d of [a, live, batched, forged]) d.free();
+  });
 });

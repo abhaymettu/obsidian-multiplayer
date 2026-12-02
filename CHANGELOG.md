@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 (2026-12-01)
+
+**Fixes**
+- A device no longer quarantines a peer's live edits as a reused OpId. The guard compared Loro's change export, which groups the same ops differently by how they arrived (live updates or one full update). Equal change exports still pass at once; unequal ones are now compared per counter.
+- CI runs on every push again. The workflow file had been rejected since 0.1.0.
+
 ## 0.2.0 (2026-12-01)
 
 **Breaking**
