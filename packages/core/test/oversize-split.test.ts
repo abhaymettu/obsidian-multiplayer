@@ -20,7 +20,7 @@ describe("oversize split (B18)", () => {
     const keys = C.epochKeys(new Uint8Array(32).fill(2), new Uint8Array(32).fill(3), 0);
     for (const u of updates) {
       expect(u.length).toBeLessThanOrEqual(UPDATE_MAX);
-      const op = C.buildOp({ ftype: 0x10, roomId: new Uint8Array(32).fill(3), keys, authorSeed: new Uint8Array(32).fill(4), capId: new Uint8Array(16), parents: [], opId: new Uint8Array(16), plain: C.opPlain(id, 1, u), hedger });
+      const op = C.buildOp({ ftype: 0x10, roomId: new Uint8Array(32).fill(3), keys, authorSeed: new Uint8Array(32).fill(4), capId: new Uint8Array(16), lastSeq: 0n, chain16: new Uint8Array(16), parents: [], opId: new Uint8Array(16), plain: C.opPlain(id, 1, u), hedger });
       expect(op.body.length).toBeLessThanOrEqual(OP_BODY_MAX);
     }
     const rebuilt = new LoroDoc(); for (const u of seedUpdates) rebuilt.import(u);

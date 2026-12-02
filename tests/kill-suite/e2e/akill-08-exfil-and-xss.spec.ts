@@ -47,7 +47,7 @@ async function shareWithAgent(page: Page, folder: string): Promise<string> {
   const before = await page.evaluate((r) => (window as any).app.plugins.plugins["multiplayer"].ctrl.shieldOn(r) as boolean, room);
   expect(before, "shield is OFF for a human-only share with no link").toBe(false);
   await page.evaluate(
-    (r) => (window as any).app.plugins.plugins["multiplayer"].ctrl.addAgent(r, { name: "Scout", mode: "editor", expiry: "24h", runsOn: "Elsewhere", client: "Claude Code" }),
+    (r) => (async (c, r, n, m) => ({ key: await c.handle(r).makeAgentKey({ name: n, slug: String(n).toLowerCase().replace(/[^a-z0-9]+/g, "-"), role: m === "read" ? 1 : 3, expiresInS: 86400, mode: m }) }))((window as any).app.plugins.plugins["multiplayer"].ctrl, r, "Scout", "editor"),
     room,
   );
   await page.waitForFunction((r) => (window as any).app.plugins.plugins["multiplayer"].ctrl.agentCount(r) > 0, room, { timeout: 15_000 });

@@ -1,177 +1,183 @@
-// AINV-08 exfiltration shield inside Obsidian (UNIFIED-SPEC 6.1, D16): Live Preview, reading view, canvas,
-// hover previews; URI allowlist on every link path; bidi pills; formula-cell notice. Per share, default ON when
-// the share holds an agent or a link cap (Controller.shieldOn).
-import { type App, Notice, type Plugin, TFile, editorInfoField } from "obsidian";
+// Scoped exfiltration shield: shared views carry .obmp-shared, media is neutralized inside those containers,
+// and one capture listener gates only clicks that start there. No global openers or prototypes are patched.
+import { type App, type Plugin, TFile, editorInfoField } from "obsidian";
 import { type Extension, Prec } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, MatchDecorator, ViewPlugin, type ViewUpdate, WidgetType } from "@codemirror/view";
-import { around } from "monkey-around";
 import type { Controller } from "./controller";
 import { BidiWidget } from "./shared/bidi-cm";
-import { CsvFormulaWatch } from "./shared/csv-watch";
-import { BIDI_RE, isExternalUrl, neutralize, neutralizeTree, pillifyBidi, restoreHeld, shieldChip, spellBidi, uriVerdict } from "./shared/shield";
+import { BIDI_RE, isExternalUrl, neutralize, neutralizeTree, pillifyBidi, restoreHeld, shieldChip, uriVerdict } from "./shared/shield";
 
-/** Test-only null arms (6.2): production never sets window.__obmpMutant. */
 function mutant(name: "noLivePreviewMediaShield" | "allowAllUriSchemes"): boolean {
-  return !!(window as unknown as { __obmpMutant?: Record<string, boolean> }).__obmpMutant?.[name];
+  return !!(globalThis as { __obmpMutant?: Record<string, boolean> }).__obmpMutant?.[name];
 }
-
-/** URLs the user chose to `Load` this session. */
 const loaded = new Set<string>();
-
-function viewPath(view: EditorView): string | null {
-  return view.state.field(editorInfoField, false)?.file?.path ?? null;
-}
+const viewPath = (view: EditorView): string | null => view.state.field(editorInfoField, false)?.file?.path ?? null;
 
 class MediaWidget extends WidgetType {
-  constructor(readonly url: string, readonly tag: "img" | "iframe") {
-    super();
-  }
-  override eq(o: MediaWidget): boolean {
-    return o.url === this.url && o.tag === this.tag;
-  }
+  readonly url: string;
+  constructor(url: string) { super(); this.url = url; }
+  override eq(o: MediaWidget): boolean { return o.url === this.url; }
   toDOM(view: EditorView): HTMLElement {
-    const doc = view.dom.ownerDocument;
-    const wrap = doc.createElement("span");
+    const doc = view.dom.ownerDocument, wrap = doc.createElement("span");
     wrap.className = "obmp-shield-slot";
-    if (loaded.has(this.url)) {
-      wrap.appendChild(loadedEl(doc, this.url, this.tag));
-      return wrap;
-    }
-    wrap.appendChild(
-      shieldChip(doc, () => {
-        loaded.add(this.url);
-        wrap.replaceChildren(loadedEl(doc, this.url, this.tag));
-      }),
-    );
+    if (loaded.has(this.url)) wrap.appendChild(img(doc, this.url));
+    else wrap.appendChild(shieldChip(doc, () => { loaded.add(this.url); wrap.replaceChildren(img(doc, this.url)); }));
     return wrap;
   }
-  override ignoreEvent(): boolean {
-    return true;
-  }
+  override ignoreEvent(): boolean { return true; }
 }
-
-function loadedEl(doc: Document, url: string, tag: "img" | "iframe"): HTMLElement {
-  const e = doc.createElement(tag);
+function img(doc: Document, url: string): HTMLElement {
+  const e = doc.createElement("img");
   e.setAttribute("referrerpolicy", "no-referrer");
-  if (tag === "iframe") {
-    e.setAttribute("sandbox", "");
-    e.setAttribute("credentialless", "");
-  } else (e as HTMLImageElement).alt = "";
+  (e as HTMLImageElement).alt = "";
   e.className = "obmp-shield-loaded";
   e.setAttribute("src", url);
   return e;
 }
+const MEDIA_RE = /!\[[^\]\n]*\]\(\s*<?((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/[^\s)>]+)>?(?:\s+"[^"\n]*")?\s*\)|!\[\[((?:https?:)?\/\/[^\]|\n]+)(?:\|[^\]\n]*)?\]\]/gi;
 
-// ![alt](http...), ![[http...]], <img|iframe|video|audio|source|embed ... src="http...">, any HTML line with css url(http...)
-const MEDIA_RE = /!\[[^\]\n]*\]\(\s*<?((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/[^\s)>]+)>?(?:\s+"[^"\n]*")?\s*\)|!\[\[((?:https?:)?\/\/[^\]|\n]+)(?:\|[^\]\n]*)?\]\]|<(img|iframe|video|audio|source|embed|object)\b[^>\n]*?\b(?:src|data|poster)\s*=\s*["']?((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/[^"'\s>]+)[^>\n]*>|<(?:[a-zA-Z][\w-]*)\b[^\n]*?\burl\(\s*["']?((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/[^"'()\s>]+)[^\n]*/gi;
-
-function shieldPlugin(ctrl: Controller): Extension {
+function editorShield(ctrl: Controller): Extension {
   const bidi = new MatchDecorator({ regexp: BIDI_RE, decoration: (m) => Decoration.replace({ widget: new BidiWidget(m[0]) }) });
-  const media = new MatchDecorator({
-    regexp: MEDIA_RE,
-    decoration: (m) => Decoration.replace({ widget: new MediaWidget(m[1] ?? m[2] ?? m[4] ?? m[5], m[3]?.toLowerCase() === "iframe" ? "iframe" : "img") }),
+  const media = new MatchDecorator({ regexp: MEDIA_RE, decoration: (m) => Decoration.replace({ widget: new MediaWidget(m[1] ?? m[2]) }) });
+  const plugin = ViewPlugin.fromClass(class {
+    bidi: DecorationSet; media: DecorationSet; shared: boolean; on: boolean;
+    readonly view: EditorView;
+    constructor(view: EditorView) {
+      this.view = view;
+      const p = viewPath(view);
+      this.shared = !!(p && ctrl.recordFor(p));
+      this.on = !!(p && ctrl.shieldForPath(p)) && !mutant("noLivePreviewMediaShield");
+      this.bidi = this.shared ? bidi.createDeco(view) : Decoration.none;
+      this.media = this.on ? media.createDeco(view) : Decoration.none;
+    }
+    update(u: ViewUpdate): void {
+      const p = viewPath(u.view), shared = !!(p && ctrl.recordFor(p)), on = !!(p && ctrl.shieldForPath(p)) && !mutant("noLivePreviewMediaShield");
+      if (shared !== this.shared || on !== this.on) {
+        this.shared = shared; this.on = on;
+        this.bidi = shared ? bidi.createDeco(u.view) : Decoration.none;
+        this.media = on ? media.createDeco(u.view) : Decoration.none;
+        return;
+      }
+      if (shared) this.bidi = bidi.updateDeco(u, this.bidi);
+      if (on) this.media = media.updateDeco(u, this.media);
+    }
+  }, {
+    provide: (pl) => [
+      EditorView.decorations.of((v) => v.plugin(pl)?.bidi ?? Decoration.none),
+      EditorView.decorations.of((v) => v.plugin(pl)?.media ?? Decoration.none),
+    ],
   });
-  const plugin = ViewPlugin.fromClass(
-    class {
-      bidi: DecorationSet;
-      media: DecorationSet;
-      on: boolean;
-      shared: boolean;
-      constructor(readonly view: EditorView) {
-        const p = viewPath(view);
-        this.shared = !!(p && ctrl.recordFor(p));
-        this.on = !!(p && ctrl.shieldForPath(p)) && !mutant("noLivePreviewMediaShield");
-        this.bidi = this.shared ? bidi.createDeco(view) : Decoration.none;
-        this.media = this.on ? media.createDeco(view) : Decoration.none;
-      }
-      update(u: ViewUpdate): void {
-        const p = viewPath(u.view);
-        const shared = !!(p && ctrl.recordFor(p));
-        const on = !!(p && ctrl.shieldForPath(p)) && !mutant("noLivePreviewMediaShield");
-        if (shared !== this.shared || on !== this.on) {
-          this.shared = shared;
-          this.on = on;
-          this.bidi = shared ? bidi.createDeco(u.view) : Decoration.none;
-          this.media = on ? media.createDeco(u.view) : Decoration.none;
-          return;
-        }
-        if (shared) this.bidi = bidi.updateDeco(u, this.bidi);
-        if (on) this.media = media.updateDeco(u, this.media);
-      }
-    },
-    {
-      provide: (pl) => [
-        EditorView.decorations.of((v) => v.plugin(pl)?.bidi ?? Decoration.none),
-        // media stays replaced while the cursor is elsewhere; on the line being edited Obsidian shows source anyway
-        EditorView.decorations.of((v) => {
-          const d = v.plugin(pl)?.media ?? Decoration.none;
-          if (d === Decoration.none) return d;
-          const sel = v.state.selection.main;
-          const line = v.state.doc.lineAt(sel.head);
-          return d.update({ filter: (from, to) => to < line.from || from > line.to });
-        }),
-      ],
-    },
-  );
-  return Prec.highest(plugin);
+  const sharedClass = EditorView.editorAttributes.compute(["doc", editorInfoField], (state) => {
+    const p = state.field(editorInfoField, false)?.file?.path;
+    return p && ctrl.recordFor(p) ? { class: "obmp-shared" } : ({} as Record<string, string>);
+  });
+  return [Prec.highest(plugin), sharedClass];
 }
 
-/** Links: one gate for clicks, middle clicks, window.open and obsidian:// dispatch. */
-function blocked(href: string | null | undefined): boolean {
-  if (!href || mutant("allowAllUriSchemes")) return false;
-  return uriVerdict(href) === "block";
+function chipFor(held: Element, released: WeakSet<Element>): void {
+  if (held.previousElementSibling?.classList.contains("obmp-shield-chip")) return;
+  const chip = shieldChip(document, () => { released.add(held); restoreHeld(held); chip.remove(); });
+  held.parentElement?.insertBefore(chip, held);
+}
+
+function guard(root: Element, released: WeakSet<Element>): void {
+  if (mutant("noLivePreviewMediaShield")) return;
+  const held = new Set(neutralizeTree(root, (e) => released.has(e)));
+  if (root.matches("[data-obmp-held]")) held.add(root);
+  for (const e of Array.from(root.querySelectorAll("[data-obmp-held]"))) held.add(e);
+  for (const e of held) if (!e.closest(".obmp-shield-slot")) chipFor(e, released);
+}
+
+// Bidi pills on every new node of a shared view (C43, U4: shield on or off); media held only while shielded.
+function observeShared(el: Element, plugin: Plugin, shielded: () => boolean, released: WeakSet<Element>): void {
+  if (shielded()) guard(el, released);
+  const mo = new MutationObserver((recs) => {
+    for (const r of recs) {
+      const t = r.target as Element;
+      if (t.closest?.(".obmp-shield-chip, .obmp-bidi")) continue;
+      for (const n of Array.from(r.addedNodes)) {
+        if (n.nodeType !== 1) continue;
+        const e = n as Element;
+        if (e.closest(".obmp-shield-chip, .obmp-bidi")) continue;
+        if (!e.closest(".cm-editor")) pillifyBidi(e);
+        if (shielded()) guard(e, released);
+      }
+      if (r.type === "attributes" && !released.has(t) && shielded()) guard(t, released);
+    }
+  });
+  mo.observe(el, { subtree: true, childList: true, attributes: true, attributeFilter: ["src", "srcset", "style", "data", "poster"] });
+  plugin.register(() => mo.disconnect());
 }
 
 export function installShield(plugin: Plugin, app: App, ctrl: Controller): void {
-  plugin.registerEditorExtension(shieldPlugin(ctrl));
-
-  // which open views sit in a shielded share
-  const shieldedRoot = (el: Element): boolean => {
-    if (el.closest(".hover-popover")) return ctrl.host.settings.shares.some((s) => ctrl.shieldOn(s.room_id_b64u));
-    const leafEl = el.closest(".workspace-leaf-content");
-    if (!leafEl) return false;
-    let hit = false;
-    app.workspace.iterateAllLeaves((leaf) => {
-      if (hit || leaf.view.containerEl !== leafEl) return;
-      const f = (leaf.view as unknown as { file?: TFile | null }).file;
-      hit = !!(f && ctrl.shieldForPath(f.path));
-    });
-    return hit;
-  };
-  const sharedRoot = (el: Element): boolean => {
-    const leafEl = el.closest(".workspace-leaf-content");
-    let hit = false;
-    app.workspace.iterateAllLeaves((leaf) => {
-      if (hit || leaf.view.containerEl !== leafEl) return;
-      const f = (leaf.view as unknown as { file?: TFile | null }).file;
-      hit = !!(f && ctrl.recordFor(f.path));
-    });
-    return hit;
-  };
-
+  plugin.registerEditorExtension(editorShield(ctrl));
   const released = new WeakSet<Element>();
-  const chipFor = (held: Element) => {
-    if (held.previousElementSibling?.classList.contains("obmp-shield-chip")) return;
-    const chip = shieldChip(document, () => {
-      released.add(held);
-      restoreHeld(held);
-      chip.remove();
-    });
-    held.parentElement?.insertBefore(chip, held);
-  };
-  const guard = (root: Element) => {
-    if (mutant("noLivePreviewMediaShield")) return;
-    // C38: an element the user released with Load keeps its media when the observer sees it again
-    const held = new Set(neutralizeTree(root, (e) => released.has(e)));
-    // elements the sanitizer hook already held arrive without a chip
-    if (root.matches("[data-obmp-held]")) held.add(root);
-    for (const e of Array.from(root.querySelectorAll("[data-obmp-held]"))) held.add(e);
-    for (const e of held) if (!e.closest(".obmp-shield-slot")) chipFor(e);
-  };
 
-  // Obsidian's HTML blocks (Live Preview cm-html-embed, reading view) go through window.DOMPurify on an
-  // inert document, then get attached and measured in the same task: hold media there, before any fetch.
-  // armed while any open leaf shows a shielded file; read at sanitize time so a note being opened counts
+  plugin.registerMarkdownPostProcessor((el, ctx) => {
+    if (!ctrl.recordFor(ctx.sourcePath)) return;
+    el.addClass("obmp-shared");
+    pillifyBidi(el);
+    if (ctrl.shieldForPath(ctx.sourcePath)) observeShared(el, plugin, () => ctrl.shieldForPath(ctx.sourcePath), released);
+  }, -1000);
+
+  // Canvas link nodes point their <webview>/<iframe> at the URL inside Obsidian's render frame, before any observer
+  // runs. Each canvas instance gets an own-property addNode that gives its link nodes an own setFrameUrl: in a shielded
+  // share the URL is held on the frame (data-obmp-src + chip) instead. Nothing outside that canvas object changes.
+  type LinkNode = { url: string; frameEl?: HTMLElement | null; setFrameUrl?: () => void; obmpHeld?: true };
+  type CanvasLike = { addNode: (n: LinkNode) => void; nodes?: Map<string, LinkNode>; obmpHooked?: true };
+  const holdLinks = (view: { file?: TFile | null; canvas?: CanvasLike; containerEl?: HTMLElement }) => {
+    const canvas = view.canvas;
+    if (!canvas || canvas.obmpHooked) return;
+    canvas.obmpHooked = true;
+    const shielded = () => { const p = view.file?.path; return !!(p && ctrl.recordFor(p) && ctrl.shieldForPath(p)); };
+    const wrapNode = (n: LinkNode) => {
+      const own = n.setFrameUrl;
+      if (typeof own !== "function" || n.obmpHeld) return;
+      n.obmpHeld = true;
+      n.setFrameUrl = function (this: LinkNode) {
+        const fr = this.frameEl;
+        if (fr && !released.has(fr) && !mutant("noLivePreviewMediaShield") && isExternalUrl(this.url) && shielded()) {
+          fr.setAttribute("data-obmp-src", this.url);
+          fr.setAttribute("data-obmp-held", "1");
+          view.containerEl?.classList.add("obmp-shared");
+          if (fr.parentElement?.isConnected) chipFor(fr, released);
+          return;
+        }
+        own.call(this);
+      };
+    };
+    const add = canvas.addNode;
+    canvas.addNode = function (this: CanvasLike, n: LinkNode) { wrapNode(n); return add.call(this, n); };
+    canvas.nodes?.forEach(wrapNode);
+    plugin.register(() => { canvas.addNode = add; delete canvas.obmpHooked; });
+  };
+  type ViewRegistry = { viewByType?: Record<string, (leaf: unknown) => { file?: TFile | null; canvas?: CanvasLike; containerEl?: HTMLElement }> };
+  const reg = (app as unknown as { viewRegistry?: ViewRegistry }).viewRegistry?.viewByType;
+  const makeCanvas = reg?.canvas;
+  if (reg && typeof makeCanvas === "function") {
+    reg.canvas = (leaf) => { const v = makeCanvas(leaf); holdLinks(v); return v; };
+    plugin.register(() => { reg.canvas = makeCanvas; });
+  }
+
+  const observed = new WeakSet<Element>();
+  const markCanvas = () => {
+    for (const leaf of app.workspace.getLeavesOfType("canvas")) {
+      const f = (leaf.view as unknown as { file?: TFile | null }).file;
+      const el = leaf.view.containerEl;
+      holdLinks(leaf.view as never);
+      if (!f || !ctrl.recordFor(f.path) || observed.has(el)) continue;
+      observed.add(el);
+      el.classList.add("obmp-shared");
+      pillifyBidi(el);
+      observeShared(el, plugin, () => !!(f && ctrl.shieldForPath(f.path)), released);
+    }
+  };
+  plugin.registerEvent(app.workspace.on("layout-change", markCanvas));
+  markCanvas();
+
+  // Obsidian's HTML blocks (Live Preview cm-html-embed, reading view) go through window.DOMPurify on an inert document,
+  // then get attached and measured in the same task: hold media there, before any fetch. DOMPurify's own hook API,
+  // armed only while an open leaf shows a shielded file.
   const armed = (): boolean => {
     let hit = false;
     app.workspace.iterateAllLeaves((leaf) => {
@@ -182,198 +188,54 @@ export function installShield(plugin: Plugin, app: App, ctrl: Controller): void 
   };
   const purify = (window as unknown as { DOMPurify?: { addHook(h: string, f: (n: Node) => void): void; removeHook(h: string, f?: (n: Node) => void): void } }).DOMPurify;
   if (purify) {
-    const hook = (n: Node) => {
-      if (n.nodeType === 1 && !mutant("noLivePreviewMediaShield") && armed()) neutralize(n as Element);
-    };
+    const hook = (n: Node) => { if (n.nodeType === 1 && !mutant("noLivePreviewMediaShield") && armed()) neutralize(n as Element); };
     purify.addHook("afterSanitizeAttributes", hook);
     plugin.register(() => purify.removeHook("afterSanitizeAttributes", hook));
-  }
-
-  // Canvas link nodes: Obsidian sets src (and calls loadURL) on a <webview> (desktop) or <iframe> (mobile)
-  // itself, often before the node is attached, so hold the URL at the setter.
-  const holdFrame = (el: Element, url: string): boolean => {
-    if (released.has(el) || !el.classList.contains("canvas-link") || mutant("noLivePreviewMediaShield") || !isExternalUrl(url) || !armed()) return false;
-    el.setAttribute("data-obmp-src", url);
-    el.setAttribute("data-obmp-held", "1");
-    const box = el.parentElement;
-    if (box?.isConnected && shieldedRoot(box)) chipFor(el);
-    return true;
-  };
-  // <iframe> src is a native accessor; Electron's <webview> keeps src on the instance and writes it with setAttribute
-  const frameProtos: object[] = [HTMLIFrameElement.prototype];
-  plugin.register(
-    around(Element.prototype as { setAttribute: (n: string, v: string) => void }, {
-      setAttribute: (next) =>
-        function (this: Element, n: string, v: string) {
-          if (n === "src" && (this.tagName === "WEBVIEW" || this.tagName === "IFRAME") && holdFrame(this, String(v))) return;
-          return next.call(this, n, v);
-        },
-    }),
-  );
-  try {
-    const wv = Object.getPrototypeOf(document.createElement("webview")) as object;
-    if (typeof (wv as { loadURL?: unknown }).loadURL === "function") frameProtos.push(wv);
-  } catch {
-    /* no webview tag outside Electron */
-  }
-  for (const proto of frameProtos) {
-    let owner: object | null = proto;
-    let desc: PropertyDescriptor | undefined;
-    while (owner && !(desc = Object.getOwnPropertyDescriptor(owner, "src"))) owner = Object.getPrototypeOf(owner);
-    if (desc?.set && desc.get) {
-      const { get, set } = desc;
-      const own = owner === proto;
-      Object.defineProperty(proto, "src", {
-        configurable: true,
-        enumerable: desc.enumerable,
-        get,
-        set(this: Element, v: string) {
-          if (holdFrame(this, String(v))) return;
-          set.call(this, v);
-        },
-      });
-      plugin.register(() => {
-        if (own) Object.defineProperty(proto, "src", desc as PropertyDescriptor);
-        else delete (proto as Record<string, unknown>).src;
-      });
-    }
-    if (typeof (proto as { loadURL?: unknown }).loadURL === "function") {
-      plugin.register(
-        around(proto as { loadURL: (u: string, ...r: unknown[]) => unknown }, {
-          loadURL: (next) =>
-            function (this: Element, u: string, ...rest: unknown[]) {
-              if (holdFrame(this, String(u))) return Promise.resolve();
-              return next.call(this, u, ...rest);
-            },
-        }),
-      );
-    }
-  }
-
-  // reading view and embeds: neutralize before the section is attached, pill bidi controls
-  plugin.registerMarkdownPostProcessor((el, ctx) => {
-    if (!ctrl.recordFor(ctx.sourcePath)) return;
-    if (ctrl.shieldForPath(ctx.sourcePath)) guard(el);
-    pillifyBidi(el);
-  }, -1000);
-
-  // backstop for every other renderer (canvas link and file nodes, Live Preview embeds, hover previews)
-  const mo = new MutationObserver((recs) => {
-    for (const r of recs) {
-      if (r.type === "attributes") {
-        const t = r.target as Element;
-        if (t.getAttribute("data-obmp-held") == null && !released.has(t) && shieldedRoot(t)) guard(t);
-        continue;
-      }
-      for (const n of Array.from(r.addedNodes)) {
+    // the hook cannot tell which view a fragment is for: media it held outside a shared view goes back on attach
+    const giveBack = new MutationObserver((recs) => {
+      for (const r of recs) for (const n of Array.from(r.addedNodes)) {
         if (n.nodeType !== 1) continue;
         const e = n as Element;
-        if (e.closest(".obmp-shield-slot, .obmp-shield-loaded")) continue;
-        // C43: live canvas edits re-render card text; pills on every new node in a shared canvas (U4: shield on or
-        // off, as the layout-change pass), never inside CodeMirror's own DOM
-        if (e.closest('.workspace-leaf-content[data-type="canvas"]') && !e.closest(".cm-editor") && sharedRoot(e)) pillifyBidi(e);
-        if (shieldedRoot(e)) guard(e);
-        // the sanitizer hook holds media for every open view; give it back outside shielded shares
-        else if (e.closest(".workspace-leaf-content"))
-          for (const h of [e, ...Array.from(e.querySelectorAll("[data-obmp-held]"))]) if (h.getAttribute("data-obmp-held") != null) restoreHeld(h);
+        if (e.closest(".obmp-shared")) continue;
+        const held = e.matches("[data-obmp-held]") ? [e] : [];
+        for (const h of Array.from(e.querySelectorAll("[data-obmp-held]"))) if (!h.closest(".obmp-shared")) held.push(h);
+        for (const h of held) restoreHeld(h);
       }
-    }
-  });
-  mo.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["src", "srcset", "style", "data", "poster"] });
-  plugin.register(() => mo.disconnect());
+    });
+    giveBack.observe(document.body, { childList: true, subtree: true });
+    plugin.register(() => giveBack.disconnect());
+  }
 
-  // canvas card text and file previews: bidi pills too (they bypass the editor extension)
-  plugin.registerEvent(
-    app.workspace.on("layout-change", () => {
-      for (const leaf of app.workspace.getLeavesOfType("canvas")) {
-        const f = (leaf.view as unknown as { file?: TFile | null }).file;
-        if (f && ctrl.recordFor(f.path)) pillifyBidi(leaf.view.containerEl);
-      }
-    }),
-  );
-
-  // clicks on anchors anywhere in a shared view (reading view, canvas, hover); capture phase runs before Obsidian
   const onClick = (e: MouseEvent) => {
-    const a = (e.target as Element | null)?.closest?.("a[href], [data-href]");
-    if (!a) return;
-    const href = a.getAttribute("href") ?? a.getAttribute("data-href");
-    if (blocked(href) && (sharedRoot(a) || a.closest(".hover-popover"))) {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-    }
+    const t = e.target as Element | null;
+    if (!t?.closest?.(".obmp-shared") || mutant("allowAllUriSchemes")) return;
+    const a = t.closest("a[href], [data-href]");
+    const href = a ? a.getAttribute("href") ?? a.getAttribute("data-href") : livePreviewHref(t);
+    if (!href || uriVerdict(href) !== "block") return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation?.();
   };
   for (const t of ["click", "auxclick", "mousedown"] as const) plugin.registerDomEvent(document, t, onClick, { capture: true });
+}
 
-  // Live Preview link text and Obsidian's own openers go through window.open and the URI dispatcher
-  const activeShared = () => {
-    const f = app.workspace.getActiveFile();
-    return !!(f && ctrl.recordFor(f.path));
-  };
-  plugin.register(
-    around(window as unknown as { open: (...a: unknown[]) => unknown }, {
-      open: (next) =>
-        function (this: unknown, url?: unknown, ...rest: unknown[]) {
-          if (url != null && blocked(String(url)) && activeShared()) return null;
-          return next.call(this, url, ...rest);
-        },
-    }),
-  );
-  const ws = app.workspace as unknown as { handleExternalUrl?: (u: string) => unknown };
-  if (typeof ws.handleExternalUrl === "function") {
-    plugin.register(
-      around(ws as Required<typeof ws>, {
-        handleExternalUrl: (next) =>
-          function (this: unknown, u: string) {
-            if (blocked(u) && activeShared()) return;
-            return next.call(this, u);
-          },
-      }),
-    );
+// Live Preview draws link text as CM6 spans (no <a>), and Obsidian opens it with window.open: read the link target
+// from the document text under the click, so the capture listener gates it before Obsidian's own handler runs.
+const LINK_RE = /\[[^\]\n]*\]\(\s*<?([^\s)>]+)>?(?:\s+"[^"\n]*")?\s*\)|<([a-zA-Z][a-zA-Z0-9+.-]*:[^\s>]+)>|\b([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s)\]>]+)/g;
+export function linkAt(line: string, col: number): string | null {
+  for (const m of line.matchAll(LINK_RE)) if (col >= m.index! && col <= m.index! + m[0].length) return m[1] ?? m[2] ?? m[3] ?? null;
+  return null;
+}
+function livePreviewHref(t: Element): string | null {
+  const cm = t.closest(".cm-editor");
+  if (!cm || !t.closest(".cm-link, .cm-url, .cm-hmd-internal-link, .cm-underline, .external-link")) return null;
+  const view = EditorView.findFromDOM(cm as HTMLElement);
+  if (!view) return null;
+  try {
+    const pos = view.posAtDOM(t);
+    const line = view.state.doc.lineAt(pos);
+    return linkAt(line.text, pos - line.from);
+  } catch {
+    return null;
   }
-  const shell = (window as unknown as { require?: (m: string) => { shell?: { openExternal?: (u: string) => unknown } } }).require?.("electron")?.shell;
-  if (shell?.openExternal) {
-    plugin.register(
-      around(shell as { openExternal: (u: string) => unknown }, {
-        openExternal: (next) =>
-          function (this: unknown, u: string) {
-            if (blocked(u) && activeShared()) return Promise.resolve();
-            return next.call(this, u);
-          },
-      }),
-    );
-  }
-
-  // CSV formula cells written by an agent (3.3): read on the vault create or modify that follows the agent's op (the disk peer
-  // flushes 1 to 5 s after it, up to 15 s under load), and count only formula cells the edit added, so a person's own formulas are never blamed
-  const watch = new CsvFormulaWatch();
-  plugin.register(
-    ctrl.onOp((op) => {
-      if (!op.agent || !op.path || !CsvFormulaWatch.isCsv(op.path)) return;
-      const vp = ctrl.vaultPathOf(op.roomIdB64u, op.path);
-      if (!vp) return;
-      const f = app.vault.getAbstractFileByPath(vp);
-      if (watch.onAgentOp(vp, { at: Date.now(), room: op.roomIdB64u, cap: op.capIdB64u }, f instanceof TFile) && f instanceof TFile)
-        void app.vault.read(f).then((t) => watch.setBase(vp, t));
-    }),
-  );
-  // C45: a mounted-folder agent that creates a CSV fires create, not modify
-  const onCsv = (f: unknown) => {
-    if (!(f instanceof TFile) || !CsvFormulaWatch.isCsv(f.path)) return;
-    void app.vault.read(f).then((text) => {
-        const a = watch.onText(f.path, text, Date.now());
-        if (!a) return;
-        const name = ctrl.policy(a.room).agents.find((x) => x.capIdB64u === a.cap)?.name ?? "agent";
-        const frag = document.createDocumentFragment();
-        const wrap = frag.createDiv({ cls: "obmp-toast" });
-        wrap.createSpan({ text: `Formula cells from ${spellBidi(name)}` });
-        const review = wrap.createDiv({ cls: "obmp-toast-row" }).createEl("button", { text: "Review" });
-        const n = new Notice(frag, 10_000);
-        review.addEventListener("click", () => {
-          n.hide();
-          void app.workspace.getLeaf(false).openFile(f);
-        });
-    });
-  };
-  plugin.registerEvent(app.vault.on("create", onCsv));
-  plugin.registerEvent(app.vault.on("modify", onCsv));
 }

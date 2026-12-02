@@ -208,14 +208,14 @@ describe("KILL-03 byzantine relay", () => {
 
     // ---- (i) polyglot: authenticates under K_op[e+1] and under an attacker key K'; t_commit made for K' ----
     const kAtt = new Uint8Array(32).fill(0xa7), kcAtt = new Uint8Array(32).fill(0x5c), nonce = new Uint8Array(24).fill(3), opId = new Uint8Array(16).fill(0x42);
-    const aad = W.encodeOpAad(W.FT.OP_DELTA, roomId, e1, opId, rb.o.me.capId, []);
+    const aad = W.encodeOpAad(W.FT.OP_DELTA, roomId, e1, opId, rb.o.me.capId, 0n, new Uint8Array(16), []);
     const ctTag = polyglot(K.K_op, kAtt, nonce, aad, 4, (b) => b.set(new TextEncoder().encode("EVIL polyglot!!!EVIL polyglot!!!").subarray(0, b.length)));
     const pt1 = xchacha20poly1305(K.K_op, nonce, aad).decrypt(ctTag), pt2 = xchacha20poly1305(kAtt, nonce, aad).decrypt(ctTag);
     expect(pt1.length).toBe(64); expect(pt2.length).toBe(64);
     expect(Buffer.from(pt1).equals(Buffer.from(pt2))).toBe(false);   // two keys, two plaintexts, one ciphertext
     const tCommit = C.commitTag(kcAtt, nonce, aad, ctTag.slice(-16));
     const sig = C.edSign(rb.o.me.seed, C.opSigMsg(aad, ctTag, tCommit));      // a writer signs it: sig passes everywhere
-    const body = W.encodeClientOp({ opId, capId: rb.o.me.capId, parents: [], nonce, ctTag, tCommit, sig });
+    const body = W.encodeClientOp({ opId, capId: rb.o.me.capId, lastSeq: 0n, chain16: new Uint8Array(16), parents: [], nonce, ctTag, tCommit, sig });
     const imp0 = importsOf(sa), vv0 = vvA(), log0 = byz.honest.room(sa.roomIdB64u)!.log.length;
     (rb as unknown as { send(t: number, b: Uint8Array, e?: number): number }).send(W.FT.OP_DELTA, body, e1);
     await clock.advance(200);
@@ -245,11 +245,10 @@ describe("KILL-03 byzantine relay", () => {
     expect(C.decodeBundle(C.openCheckpointBlob(K, roomId, act, evilBlob)).length).toBe(1);
     byz.httpRewrite((v, req, res) => v === "dave-blob" && req.method === "GET" && req.url.includes("/checkpoints/") ? { ...res, body: evilBlob, headers: { ...res.headers, "content-length": String(evilBlob.length) } } : res);
 
-    const link = await sa.makeLink(3);
     for (const [name, code] of [["dave-digest", "ERR_RELAY_EQUIVOCATION"], ["dave-sig", "ERR_RELAY_EQUIVOCATION"], ["dave-blob", "ERR_COMMIT_MISMATCH"]] as const) {
       const d = peer(name, 330 + name.length);
       let sd: unknown = null;
-      try { sd = await d.engine.mountShare(link, `${name}/plan.md`); } catch { /* a mount that detaches during catch-up may reject */ }
+      try { sd = await d.engine.mountShare(await sa.makeLink(3), `${name}/plan.md`); } catch { /* a mount that detaches during catch-up may reject */ }
       await clock.advance(1_000);
       expect(d.alerts(), name).toContain(code);
       const ck = (byz.seen.get(name) ?? []).filter(isCk).length;

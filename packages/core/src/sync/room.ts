@@ -1,7 +1,7 @@
 // Room client: SPEC 4.4 (outbox, liveness), 5.6 (handshake, plans), 5.7 (client op order), 5.8 (chain, equivocation),
 // 5.9 (presence), 5.10 (epoch records), 5.11 (checkpoints, election, attestation), 5.14 (stamps), 5.19 (cert cache).
 import { LoroDoc, decodeImportBlobMeta } from "loro-crdt";
-import { metaSpans } from "../doc/inspect.js";
+import { guardImportBlob, guardImportMeta, metaSpans } from "../doc/inspect.js";
 import { scratchDoc, scratchScope } from "../doc/scratch.js";
 import type { ClockPort, RandomPort, Socket, StorePort, TransportPort } from "../ports.js";
 import * as W from "../wire/index.js";
@@ -17,12 +17,14 @@ export const CAP_REPLY_WAIT_MS = 3_000;
 /** Sum of update bytes a coalesced run may take in; the merged export is checked against UPDATE_MAX again. */
 export const MERGE_INPUT_MAX = 512 * 1024;
 export const COMPACT_SEQS = 256, COMPACT_BYTES = 256 * 1024, ONLINE_MS = 10_000;
+/** recent sequenced entries kept for relay-tail repair; older or larger tails detach rather than guessing */
+export const TAIL_CACHE_MAX_ENTRIES = 1024, TAIL_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 
 export interface Me { capId: Uint8Array; seed: Uint8Array; kxPriv: Uint8Array; chain: Uint8Array[]; role: number }
 /** a WRITE or ADMIN cap held by a person: agent caps never author checkpoints or fork reports (E-A3) */
 export const personWriter = (c: CapInfo): boolean => { if (c.role < 3) return false; try { return !C.isAgent(c.certs[0]!); } catch { return false; } };
 export interface CapInfo { capId: Uint8Array; role: number; pub: Uint8Array; kxPub: Uint8Array; chain: Uint8Array[]; certs: W.CapCert[] }
-export interface Applied { docId: Uint8Array; kind: number; update: Uint8Array; capId: Uint8Array | null; seq: bigint; checkpoint: boolean; /** an entry this device had already applied before a restart (seq <= stored HWM): our own ops come back here */ replay?: boolean; /** hex SHA-256 of the sequenced entry (the quarantine key) */ opHash?: string; /** delivered before SYNC_DONE (catch-up): the engine may batch it */ catchup?: boolean; /** decodeImportBlobMeta(update).partialEndVersionVector, already decoded by the room */ endVV?: Map<string, number>; /** headerSpans(update), from the same decode */ spans?: Array<{ peer: bigint; from: number; to: number }>; /** the author's verified chain (import rules, 2.4) */ author?: CapInfo; /** the relay's sequencing time of the entry (ms since epoch), when it carries one */ tsMs?: number; /** E-A9 B14: with `hooks.judges`, the engine calls this once it accepts the entry; confirmed_vv advances only then */ confirm?: () => void }
+export interface Applied { docId: Uint8Array; kind: number; update: Uint8Array; capId: Uint8Array | null; seq: bigint; checkpoint: boolean; /** an entry this device had already applied before a restart (seq <= stored HWM): our own ops come back here */ replay?: boolean; /** hex SHA-256 of the sequenced entry (the quarantine key) */ opHash?: string; /** delivered before SYNC_DONE (catch-up): the engine may batch it */ catchup?: boolean; /** decodeImportBlobMeta(update).partialEndVersionVector, already decoded by the room */ endVV?: Map<string, number>; /** headerSpans(update), from the same decode */ spans?: Array<{ peer: bigint; from: number; to: number }>; /** that decode itself: the reused-OpId guard reads it instead of decoding again (KILL-12) */ meta?: ReturnType<typeof decodeImportBlobMeta>; /** the author's verified chain (import rules, 2.4) */ author?: CapInfo; /** the relay's sequencing time of the entry (ms since epoch), when it carries one */ tsMs?: number; /** E-A9 B14: with `hooks.judges`, the engine calls this once it accepts the entry; confirmed_vv advances only then */ confirm?: () => void }
 export interface PresenceRx { capId: Uint8Array; plain: W.PresencePlain; role: number }
 export interface RoomHooks {
   apply(a: Applied): void | Promise<void>;
@@ -62,6 +64,7 @@ type State = "live" | "catching-up" | "offline" | "detached";
 interface Pending { opId: Uint8Array; ftype: number; plain: Uint8Array; stored?: boolean; /** handed to a socket at least once, or loaded from the store (it may have been) */ everSent?: boolean;
   /** in memory only: the Loro update's partial start/end version vectors when known at submit (a local commit) */ meta?: { start: Map<string, number>; end: Map<string, number> } }
 interface Sent { body: Uint8Array; ftype: number; epoch: number; retry?: boolean; /** sha256(body), from buildOp */ opHash?: Uint8Array }
+interface TailRecovery { relaySeq: bigint; relayHash: Uint8Array; entries: W.SequencedEntry[]; next: number; started: boolean }
 
 const kh = (b: Uint8Array) => hex(b);
 const isInvalidState = (e: unknown) => (e as { name?: string })?.name === "InvalidStateError";
@@ -76,6 +79,9 @@ export class RoomClient {
   chainAt = new Map<bigint, Uint8Array>();
   entryHashes = new Map<string, bigint>(); // SHA256(entry) -> seq
   private seqHash = new Map<bigint, string>(); // seq -> SHA256(entry), for the parent frontier
+  private tailEntries = new Map<bigint, W.SequencedEntry>();
+  private tailEntryBytes = 0;
+  private tailRecovery: TailRecovery | null = null;
   caps = new Map<string, CapInfo>();
   revoked = new Map<string, bigint>();
   /** CAP_QUERY waiters by request_id. The relay echoes the query's request_id in its CAP_CERTS reply and pushes
@@ -205,7 +211,7 @@ export class RoomClient {
   /** Rejoin from DETACHED (5.6 B15): drop relay state, keep docs and outbox. */
   async rejoin() {
     this.head = { seq: 0n, hash: zeros(32) }; this.hwm = { epoch: 0, seq: 0n, hash: zeros(32) }; this.chainAt.clear(); this.entryHashes.clear(); this.seqHash.clear();
-    this.contStart = 1n; this.records.clear(); this.lastRecordHash = zeros(32); this.activeCkpt = zeros(16); this.coversSeq = 0n; this.coversChainHash = zeros(32); this.deferredAttest = null; this.liveHeaders.clear(); this.hdrWait.clear(); this.authorPrev.clear(); this.prevCkpt = null; this.activeAuthor = null;
+    this.tailEntries.clear(); this.tailEntryBytes = 0; this.tailRecovery = null; this.contStart = 1n; this.records.clear(); this.lastRecordHash = zeros(32); this.activeCkpt = zeros(16); this.coversSeq = 0n; this.coversChainHash = zeros(32); this.deferredAttest = null; this.liveHeaders.clear(); this.hdrWait.clear(); this.authorPrev.clear(); this.prevCkpt = null; this.activeAuthor = null;
     this.confirmed.clear(); this.confLog = []; this.confirmedApprox = false; this.recTip = 0;
     await this.storeOp(() => this.o.store.del("rectip", this.roomB64u)).catch(() => undefined);
     await this.saveRState();
@@ -220,7 +226,9 @@ export class RoomClient {
     const c = this.keyCache.get(e); if (c && c.k === k) return c.keys;
     const keys = C.epochKeys(k, this.o.roomId, e); this.keyCache.set(e, { k, keys }); return keys;
   }
-  safetyFingerprint(): string { return C.safetyFingerprint(this.o.adminPub, this.curEpoch, this.activeCkptStatus === 2 ? this.coversChainHash : zeros(32)); }
+  // the live head, not the last checkpoint: a forked log diverges the words at once, where a checkpoint
+  // fingerprint only moved at attestation time and a relay could serve a stale-but-verified one to both sides
+  safetyFingerprint(): string { return C.safetyFingerprint(this.o.adminPub, this.head.seq, this.head.hash); }
 
   // ---------- connection lifecycle ----------
   private enqueue(f: () => Promise<void> | void) {
@@ -278,8 +286,25 @@ export class RoomClient {
     if (this.pongT) this.o.clock.clearTimeout(this.pongT);
     this.pongT = this.o.clock.setTimeout(() => { this.pongT = null; if (this.sock === s) { this.sock = null; this.clearTimers(); this.dropInflight("socket silent"); this.state = "offline"; this.o.hooks.status(); try { s.close(4000); } catch { /* already gone */ } this.backoff = 0; this.scheduleReconnect(); } }, PONG_WAIT_MS);
   }
-  async suspend() { this.suspended = true; this.clearTimers(); if (this.reconnT) { this.o.clock.clearTimeout(this.reconnT); this.reconnT = null; } this.sock?.close(1000); this.sock = null; if (this.state !== "detached") this.state = "offline"; }
-  async resume() { this.suspended = false; this.backoff = 0; if (this.sock?.open) this.probe(); else this.connect(); }
+  private drainWaiters: Array<() => void> = [];
+  private notifyDrained() { for (const f of this.drainWaiters.splice(0)) f(); }
+  private lifeGen = 0;
+  async suspend(o?: { drainMs?: number }) {
+    const drainMs = o?.drainMs;
+    if (drainMs && this.outbox.length && this.sock?.open && !this.stopped) {
+      const gen = ++this.lifeGen;
+      await new Promise<void>((resolve) => {
+        let t: unknown = null;
+        const fin = () => { if (t !== null) { this.o.clock.clearTimeout(t as never); t = null; this.drainWaiters = this.drainWaiters.filter((f) => f !== fin); resolve(); } };
+        this.drainWaiters.push(fin);
+        t = this.o.clock.setTimeout(fin, drainMs);
+      });
+      // a resume (app back in front) or another suspend during the drain owns the socket now
+      if (gen !== this.lifeGen) return;
+    }
+    this.suspended = true; this.clearTimers(); if (this.reconnT) { this.o.clock.clearTimeout(this.reconnT); this.reconnT = null; } this.sock?.close(1000); this.sock = null; if (this.state !== "detached") this.state = "offline";
+  }
+  async resume() { this.lifeGen++; this.suspended = false; this.backoff = 0; if (this.sock?.open) this.probe(); else this.connect(); }
   async stop() { this.stopped = true; await this.suspend(); for (const t of [this.electT, this.epochAskT]) if (t) this.o.clock.clearTimeout(t); }
   private send(type: number, body: Uint8Array, epoch = this.curEpoch): number {
     const id = this.reqId; this.reqId = this.reqId >= 0xffffffff ? 1 : this.reqId + 1;   // never 0: 0 marks a pushed CAP_CERTS
@@ -295,6 +320,52 @@ export class RoomClient {
     this.state = "detached"; this.clearTimers(); this.dropInflight(code); this.sock?.close(1000); this.sock = null; this.o.hooks.status();
   }
 
+  private rememberTailEntry(e: W.SequencedEntry) {
+    if (this.tailEntries.has(e.seq)) return;
+    const copy: W.SequencedEntry = { ...e, prevChainHash: e.prevChainHash.slice(), chainHash: e.chainHash.slice(), entry: e.entry.slice() };
+    this.tailEntries.set(e.seq, copy);
+    this.tailEntryBytes += copy.entry.length + 89;
+    while (this.tailEntries.size > TAIL_CACHE_MAX_ENTRIES || this.tailEntryBytes > TAIL_CACHE_MAX_BYTES) {
+      const first = this.tailEntries.keys().next().value as bigint | undefined;
+      if (first === undefined) break;
+      const old = this.tailEntries.get(first)!;
+      this.tailEntryBytes -= old.entry.length + 89;
+      this.tailEntries.delete(first);
+    }
+  }
+
+  /** Build the repair plan for a relay head behind our high-water mark, or say why none is safe. */
+  private prepareTailRecovery(seq: bigint, hash: Uint8Array): "ok" | "equivocation" | "rollback" | null {
+    if (seq >= this.hwm.seq) return null;
+    const known = seq === 0n ? zeros(32) : this.chainAt.get(seq);
+    if (!known) return "rollback";
+    if (!eq(known, hash)) return "equivocation";
+    const entries: W.SequencedEntry[] = [];
+    for (let q = seq + 1n; q <= this.hwm.seq; q++) {
+      const e = this.tailEntries.get(q);
+      if (!e || (e.entryType !== W.FT.OP_DELTA && e.entryType !== W.FT.OP_COMMENT)) return "rollback";
+      entries.push(e);
+    }
+    this.tailRecovery = { relaySeq: seq, relayHash: hash.slice(), entries, next: 0, started: false };
+    return "ok";
+  }
+
+  private startTailRecovery() {
+    const r = this.tailRecovery;
+    if (!r || r.started) return;
+    r.started = true;
+    for (const e of r.entries) this.send(e.entryType, e.entry, e.epoch);
+  }
+
+  private async finishTailRecovery() {
+    this.tailRecovery = null;
+    if (this.state !== "live") { this.state = "live"; this.o.hooks.status(); }
+    await this.saveHwm();
+    await this.flushOutbox();
+    this.o.hooks.synced?.();
+    this.maybeElect();
+  }
+
   // ---------- inbound ----------
   private async onFrame(msg: Uint8Array) {
     if (this.state === "detached") return;
@@ -304,7 +375,7 @@ export class RoomClient {
       case W.FT.AUTH_CHALLENGE: return this.onChallenge(f);
       case W.FT.AUTH_OK: {
         const ok = W.decodeAuthOk(f.body); this.plan = ok.syncPlan;
-        if (ok.syncPlan === 3) return this.detach("ERR_RELAY_ROLLBACK", "relay does not know our high-water mark");
+        if (ok.syncPlan === 3 && !this.tailRecovery) return this.detach("ERR_RELAY_ROLLBACK", "relay does not know our high-water mark");
         // a new connection: ops sent on the old socket may never have arrived; resend every unacked op (same op_id, 4.4)
         for (const k of [...this.sent.keys()]) if (k !== kh(zeros(16))) this.sent.delete(k);
         this.state = "catching-up"; this.backoff = 0; this.reaskFrom = null; this.gapAsk = null; this.o.hooks.status(); return;
@@ -328,7 +399,13 @@ export class RoomClient {
       }
       case W.FT.SYNC_DONE: {
         const d = W.decodeSyncDone(f.body); this.gapAsk = null;
-        if (d.headSeq < this.hwm.seq) return this.detach("ERR_RELAY_ROLLBACK", `relay head ${d.headSeq} below high-water mark ${this.hwm.seq}`);
+        if (d.headSeq < this.hwm.seq) {
+          const r = this.prepareTailRecovery(d.headSeq, d.headHash);
+          if (r === "equivocation") return this.detach("ERR_RELAY_EQUIVOCATION", `relay head ${d.headSeq} names another chain hash than ours`);
+          if (r !== "ok") return this.detach("ERR_RELAY_ROLLBACK", `relay head ${d.headSeq} below high-water mark ${this.hwm.seq}`);
+          this.startTailRecovery();
+          return;
+        }
         // plain 7: a head this device holds must carry the hash it holds for that seq (an equal seq included)
         { const known = d.headSeq > 0n ? this.chainAt.get(d.headSeq) : undefined; if (known && !eq(known, d.headHash)) return this.detach("ERR_RELAY_EQUIVOCATION", `relay head ${d.headSeq} names another chain hash than ours`); }
         if (this.ckptPhase && this.ckptPhase.coversSeq > this.head.seq && d.headSeq === this.ckptPhase.coversSeq) {
@@ -358,11 +435,20 @@ export class RoomClient {
   private onChallenge(f: W.Frame) {
     const ch = W.decodeAuthChallenge(f.body);
     if (!eq(ch.adminPub, this.o.adminPub)) { this.detach("ERR_RELAY_EQUIVOCATION", "challenge names another admin_pub (B29)"); return; }
-    if (ch.headSeq < this.hwm.seq) { this.detach("ERR_RELAY_ROLLBACK", `challenge head ${ch.headSeq} below high-water mark ${this.hwm.seq}`); return; }
-    { const known = ch.headSeq > 0n ? this.chainAt.get(ch.headSeq) : undefined; if (known && !eq(known, ch.headHash)) { this.detach("ERR_RELAY_EQUIVOCATION", `challenge head ${ch.headSeq} names another chain hash than ours`); return; } }
+    if (ch.headSeq < this.hwm.seq) {
+      const r = this.prepareTailRecovery(ch.headSeq, ch.headHash);
+      if (r === "equivocation") { this.detach("ERR_RELAY_EQUIVOCATION", `challenge head ${ch.headSeq} names another chain hash than ours`); return; }
+      if (r !== "ok") { this.detach("ERR_RELAY_ROLLBACK", `challenge head ${ch.headSeq} below high-water mark ${this.hwm.seq}`); return; }
+    } else {
+      this.tailRecovery = null;
+      const known = ch.headSeq > 0n ? this.chainAt.get(ch.headSeq) : undefined;
+      if (known && !eq(known, ch.headHash)) { this.detach("ERR_RELAY_EQUIVOCATION", `challenge head ${ch.headSeq} names another chain hash than ours`); return; }
+    }
     const me = this.o.me;
     const proofSig = C.authProof(me.seed, this.o.roomId, ch.nonce, ch.curEpoch);
-    this.sock?.send(W.encodeFrame(W.FT.AUTH_RESPONSE, ch.curEpoch, W.encodeAuthResponse({ certs: me.chain, proofSig, lastEpoch: this.hwm.epoch, lastSeq: this.head.seq, lastHash: this.head.hash })));
+    const anchorSeq = this.tailRecovery?.relaySeq ?? this.head.seq;
+    const anchorHash = this.tailRecovery?.relayHash ?? this.head.hash;
+    this.sock?.send(W.encodeFrame(W.FT.AUTH_RESPONSE, ch.curEpoch, W.encodeAuthResponse({ certs: me.chain, proofSig, lastEpoch: this.hwm.epoch, lastSeq: anchorSeq, lastHash: anchorHash })));
   }
   private adminCertSubject(pub: Uint8Array) {
     if (eq(pub, this.o.adminPub)) return true;
@@ -433,6 +519,7 @@ export class RoomClient {
     const ch = C.chainHash(this.head.hash, e.seq, e.epoch, e.entryType, e.entry);
     if (!eq(ch, e.chainHash)) return this.detach("ERR_RELAY_EQUIVOCATION", `entry ${e.seq} chain_hash does not recompute`);
     { const known = this.chainAt.get(e.seq); if (known && !eq(known, ch)) return this.detach("ERR_RELAY_EQUIVOCATION", `entry ${e.seq} differs from our stored high-water mark`); }
+    this.rememberTailEntry(e);
     this.head = { seq: e.seq, hash: ch }; this.chainAt.set(e.seq, ch); { const oh = kh(C.sha256(e.entry)); this.entryHashes.set(oh, e.seq); this.seqHash.set(e.seq, oh); }
     if (e.entryType === W.FT.EPOCH_ROTATE) { await this.applyRecord(e); this.rotatedSinceCkpt = true; }
     else if (e.entryType === W.FT.OP_DELTA || e.entryType === W.FT.OP_COMMENT) { this.tailBytes += e.entry.length; await this.applyOp(e); }
@@ -462,6 +549,13 @@ export class RoomClient {
     try { op = C.verifyOpSig(e.entry, e.entryType, this.o.roomId, e.epoch, info.pub); }
     catch (err) { this.o.hooks.alert("ERR_SIG_INVALID", `entry ${e.seq}: ${(err as Error).message}`, op.capId); return; }
     if (!C.checkParents(op.parents)) { this.o.hooks.alert("ERR_BAD_PARENTS", `entry ${e.seq}: parents not strictly ascending`, op.capId); return; }
+    // Chain binding (5.8 b, signed): the author's head attestation inside the op. Where it names a seq our chain
+    // already covers, the first 16 bytes of the chain hash must match ours; a mismatch is the relay (or the author)
+    // showing different logs to different members, so this client detaches rather than merge a fork.
+    if (op.lastSeq > 0n && op.lastSeq <= this.head.seq) {
+      const ours = this.chainAt.get(op.lastSeq);
+      if (ours && !eq(ours.slice(0, 16), op.chain16)) return this.detach("ERR_RELAY_EQUIVOCATION", `entry ${e.seq} binds a different chain at seq ${op.lastSeq} (5.8 b)`, op.capId);
+    }
     // Equivocation (a): a parent that names no op in our chain, counted only over a continuous verified range that
     // covers every seq the parent could occupy (5.8): from seq 1, or from a checkpoint (or restart point) at or below
     // the parent of the author's previous op seen by this client. An author's head only grows, but ops it sends before
@@ -487,19 +581,20 @@ export class RoomClient {
     if ((e.entryType === W.FT.OP_DELTA && r.kind !== 1 && r.kind !== 2) || (e.entryType === W.FT.OP_COMMENT && r.kind !== 2) || (r.kind === 2 && r.docId.length === 16 && r.docId.subarray(0, 15).every((b) => b === 0) && r.docId[15]! <= 1)) {
       this.o.hooks.alert("ERR_UNAUTHORIZED_WRITER", `entry ${e.seq}: kind ${r.kind} not allowed here (G0b)`, op.capId); return;
     }
-    let endVV: Map<string, number> | undefined, spans: Array<{ peer: bigint; from: number; to: number }> | undefined;
+    let endVV: Map<string, number> | undefined, spans: Array<{ peer: bigint; from: number; to: number }> | undefined, meta: ReturnType<typeof decodeImportBlobMeta> | undefined;
     if (r.kind === 1) {
       if (r.update.length > W.OP_BODY_MAX) { this.quarantine(oh, op.capId, "update over 1,049,600 B"); return; }
       try {
         const m = decodeImportBlobMeta(r.update, false);
-        if (m.changeNum > 1_000_000) { this.quarantine(oh, op.capId, `changeNum ${m.changeNum}`); return; }
+        const bad = guardImportMeta(m, r.update.length);
+        if (bad) { this.quarantine(oh, op.capId, bad); return; }
         endVV = m.partialEndVersionVector.toJSON() as Map<string, number>;
-        spans = metaSpans(m);
+        spans = metaSpans(m); meta = m;
         if (!this.o.hooks.judges) this.advanceConfirmed(r.docId, endVV, e.seq);
       } catch { this.quarantine(oh, op.capId, "update metadata undecodable"); return; }
     }
     const vv = endVV, confirm = this.o.hooks.judges && vv ? () => this.advanceConfirmed(r.docId, vv, e.seq) : undefined;
-    try { await this.o.hooks.apply({ docId: r.docId, kind: r.kind, update: r.update, capId: op.capId, seq: e.seq, checkpoint: false, replay: e.seq <= this.replayTo, ...(e.tsMs > 0n ? { tsMs: Number(e.tsMs) } : {}), opHash: oh, catchup: this.state === "catching-up", endVV, spans, author: info, confirm }); }
+    try { await this.o.hooks.apply({ docId: r.docId, kind: r.kind, update: r.update, capId: op.capId, seq: e.seq, checkpoint: false, replay: e.seq <= this.replayTo, ...(e.tsMs > 0n ? { tsMs: Number(e.tsMs) } : {}), opHash: oh, catchup: this.state === "catching-up", endVV, spans, meta, author: info, confirm }); }
     catch (err) { this.quarantine(oh, op.capId, `import failed: ${(err as Error).message}`); }
   }
   private advanceConfirmed(docId: Uint8Array, endVV: Map<string, number>, seq: bigint) {
@@ -598,6 +693,18 @@ export class RoomClient {
 
   private async onAck(f: W.Frame) {
     const a = W.decodeOpAck(f.body);
+    if (this.tailRecovery) {
+      const r = this.tailRecovery;
+      const expected = r.entries[r.next];
+      if (expected) {
+        const op = W.decodeClientOp(expected.entry);
+        if (!eq(op.opId, a.opId)) return;
+        if (a.seq !== expected.seq || !eq(a.chainHash, expected.chainHash)) return this.detach("ERR_RELAY_EQUIVOCATION", `tail repair entry ${expected.seq} landed at ${a.seq} with another chain hash`);
+        r.next++;
+        if (r.next >= r.entries.length) await this.finishTailRecovery();
+        return;
+      }
+    }
     const s = this.sent.get(kh(a.opId));
     if (!s) return;
     this.sent.delete(kh(a.opId));
@@ -610,6 +717,7 @@ export class RoomClient {
       const bodyHash = s.opHash ?? C.sha256(s.body);
       const ch = C.chainHashOf(this.head.hash, a.seq, s.epoch, s.ftype, bodyHash);
       if (!eq(ch, a.chainHash)) return this.detach("ERR_RELAY_EQUIVOCATION", "OP_ACK chain hash does not recompute");
+      this.rememberTailEntry({ seq: a.seq, prevChainHash: this.head.hash, chainHash: ch, tsMs: 0n, entryType: s.ftype, epoch: s.epoch, entry: s.body });
       this.head = { seq: a.seq, hash: ch }; this.chainAt.set(a.seq, ch); { const oh = kh(bodyHash); this.entryHashes.set(oh, a.seq); this.seqHash.set(a.seq, oh); }
       if (s.ftype === W.FT.EPOCH_ROTATE) { await this.applyRecord({ seq: a.seq, prevChainHash: zeros(32), chainHash: ch, tsMs: 0n, entryType: s.ftype, epoch: s.epoch, entry: s.body }); this.rotatedSinceCkpt = true; }
       else {
@@ -633,7 +741,7 @@ export class RoomClient {
       this.send(W.FT.SYNC_REQ, W.encodeSyncReq({ sinceSeq: this.head.seq, sinceHash: this.head.hash }));
     }
     const i = this.outbox.findIndex((p) => eq(p.opId, a.opId));
-    if (i >= 0) { const [gone] = this.outbox.splice(i, 1); await this.saveOutbox(); await this.storeOp(() => this.o.store.del("outbox-e", this.entryKey(gone!.opId))); if (!this.outbox.length) this.o.hooks.drained?.(); }
+    if (i >= 0) { const [gone] = this.outbox.splice(i, 1); await this.saveOutbox(); await this.storeOp(() => this.o.store.del("outbox-e", this.entryKey(gone!.opId))); if (!this.outbox.length) { this.o.hooks.drained?.(); this.notifyDrained(); } }
     this.maybeElect();
   }
   private async onError(f: W.Frame) {
@@ -744,7 +852,7 @@ export class RoomClient {
       if (this.opTok < 1) { this.schedulePace(Math.ceil((1 - this.opTok) * 1000 / OP_RATE) + 1); return; }
       this.opTok -= 1;
       if (prior && prior.epoch === this.curEpoch) { prior.retry = false; this.send(prior.ftype, prior.body, prior.epoch); continue; }
-      const b = C.buildOp({ ftype: p.ftype, roomId: this.o.roomId, keys, authorSeed: this.o.me.seed, capId: this.o.me.capId, parents, opId: p.opId, plain: p.plain, hedger: this.o.hedger });
+      const b = C.buildOp({ ftype: p.ftype, roomId: this.o.roomId, keys, authorSeed: this.o.me.seed, capId: this.o.me.capId, lastSeq: this.head.seq, chain16: this.head.hash.slice(0, 16), parents, opId: p.opId, plain: p.plain, hedger: this.o.hedger });
       this.sent.set(kh(p.opId), { body: b.body, ftype: p.ftype, epoch: this.curEpoch, opHash: b.opHash }); p.everSent = true;
       this.send(p.ftype, b.body, this.curEpoch);
     }
@@ -1102,6 +1210,7 @@ function fingerprintOf(m: Map<string, Map<bigint, number>>): Uint8Array {
  *  snapshot (checksum on). The scratch doc and its handles are freed before return. */
 function scratchSnapshotVV(snap: Uint8Array): Map<string, number> | null {
   try {
+    if (guardImportBlob(snap)) return null;
     const meta = decodeImportBlobMeta(snap, true);
     if (meta.mode !== "snapshot") return null;
     return scratchScope(() => {

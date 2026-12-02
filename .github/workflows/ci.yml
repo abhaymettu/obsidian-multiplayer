@@ -18,9 +18,23 @@ jobs:
           node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
       - name: no obsidian imports in core
         run: "! grep -rnE \"from ['\\\"]obsidian\" packages/core"
-      - run: pnpm -r test
+      - name: v0.2 merge gate suites (PKT-1/2/3 guards, relay recovery, link box, padding)
+        run: sh scripts/release-gate.sh 4 || { cat /tmp/obmp-release-gate/row-4.log; exit 1; }
+      - name: release gate wiring (stub commands)
+        run: sh scripts/release-gate.test.sh
+      - name: unit and kill suites (gate row 3; the e2e job runs Playwright)
+        run: sh scripts/release-gate.sh 3 || { cat /tmp/obmp-release-gate/row-3.log; exit 1; }
+      - name: store-legal plugin (main.js < 2.2 MB, 0 browser-global patches, plugin LOC < 3,500)
+        run: |
+          command -v rg || sudo apt-get install -y ripgrep
+          sh scripts/pkt3-gate.sh
+      - name: judge p99 flat in history (P0-2)
+        run: pnpm bench:judge
+      - name: tree view off the full rebuild at 10,000 notes (P0-8)
+        run: pnpm bench:scale
   relay:
     runs-on: ubuntu-latest
     if: hashFiles('relay/Cargo.toml') != ''

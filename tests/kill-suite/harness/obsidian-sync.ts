@@ -23,7 +23,10 @@ export class ObsidianSyncSim {
   constructor(clock: FakeClock, sides: [SyncSide, SyncSide], rnd: () => number, jitter: [number, number] = [50, 600]) { this.clock = clock; this.sides = sides; this.rnd = rnd; this.jitter = jitter; }
 
   private delay() { return this.jitter[0] + Math.floor(this.rnd() * (this.jitter[1] - this.jitter[0] + 1)); }
-  private rel(side: number, path: string) { const r = this.sides[side]!.root + "/"; return path.startsWith(r) ? path.slice(r.length) : null; }
+  /** Obsidian Sync skips every file or folder whose name starts with "." (P0-5: why the .obmp-canary never crossed) */
+  private rel(side: number, path: string) { const r = this.sides[side]!.root + "/"; if (!path.startsWith(r)) return null; const rel = path.slice(r.length); return this.dotFiles || !rel.split("/").some((g) => g.startsWith(".")) ? rel : null; }
+  /** null arm only: carry dot-files too (what the 0.1.x canary design assumed Sync did) */
+  dotFiles = false;
   private abs(side: number, rel: string) { return `${this.sides[side]!.root}/${rel}`; }
   private same(a: Uint8Array | null | undefined, b: Uint8Array | null | undefined) { return !!a && !!b && a.length === b.length && a.every((x, i) => x === b[i]); }
 
@@ -32,7 +35,7 @@ export class ObsidianSyncSim {
     for (let s = 0; s < 2; s++) {
       const side = this.sides[s]!;
       for (const f of await side.vfs.list(side.root + "/")) {
-        const rel = this.rel(s, f.path)!; const b = (await side.vfs.read(f.path))!;
+        const rel = this.rel(s, f.path); if (rel === null) continue; const b = (await side.vfs.read(f.path))!;
         if (!this.server.has(rel)) this.server.set(rel, b);
         if (this.same(this.server.get(rel), b)) this.base[s]!.set(rel, b);
       }
@@ -42,7 +45,7 @@ export class ObsidianSyncSim {
         this.clock.setTimeout(() => { void this.upload(s, rel); }, this.delay());
       }));
     }
-    // files one side has and the other lacks (each device's canary): Sync carries them on its first cycle
+    // files one side has and the other lacks: Sync carries them on its first cycle
     for (const rel of this.server.keys()) for (let s = 0; s < 2; s++) if (!this.base[s]!.has(rel)) this.clock.setTimeout(() => { void this.download(s, rel); }, this.delay());
   }
   stop() { for (const f of this.offs) f(); this.offs = []; }

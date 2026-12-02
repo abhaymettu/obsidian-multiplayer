@@ -12,16 +12,23 @@ import { csvDupKeys } from "../doc/csv.js";
 import { ScratchBag, withFork } from "../doc/scratch.js";
 import { buildRedeletes, buildRepair, contains, diskBatches, diskOnlyFrom, findDoubleImports, frToJson, fromLoroFr, toLoroFr, type Fr } from "./repair.js";
 import { vvAt, vvOf } from "../doc/vv.js";
-import { ignoredByDefault } from "../doc/ignore.js";
+import { artifactName, ignoredByDefault } from "../doc/ignore.js";
 
 /** projections of past versions kept per disk peer (LRU) */
 export const PROJ_CACHE = 32;
+/** P0-8: a rename onto an editor artifact name holds the old path this long for the file to come back (safe-write) */
+export const SAFE_WRITE_MS = 1000;
 export const SETTLE_MS = 300, HOLD_MAX = 10_000, HOLD_MAX_DUAL = 60_000, FLUSH_MS = 1000, FLUSH_MAX = 5000, RING = 16, ONE_SHOT_BUDGET = 5000;
 export const BATCH_MS = 2000, GOV_BASE = 2000, GOV_MAX = 300_000, GOV_TRIPS = 6, GOV_RESET = 600_000;
 export const ATTIC_CAP = 256 * 1024 * 1024, ATTIC_DAYS = 30;
 /** AINV-04 inbound breaker window and limits (UNIFIED-SPEC 6.1) */
 export const WIPE_MS = 60_000, WIPE_ZERO = 5;
 export const CANARY_RE = /(^|\/)\.obmp-canary-[0-9a-f]{16}\.md$/;
+/** P0-8: the middle name of a case-only rename on a case-insensitive volume (Note.md -> .obmp-case-<hex>-note.md ->
+ *  note.md). Its events are this device's own; a scan that finds one (a crash between the two hops) ends the hop. */
+/** P0-8: text files synced whole, like attachments: Excalidraw drawings keep their scene in one compressed-json line */
+export const WHOLE_FILE_RE = /\.excalidraw\.md$/i;
+export const CASE_TMP_RE = /(^|\/)\.obmp-case-[0-9a-f]{8}-([^/]+)$/;
 
 export interface Shadow { path: string; F_w: Fr; H_w: string; size: number; mtimeNs: string; gen: number; ring: Array<[string, Fr]>; draft?: string; oneShotPeers: number; blob?: string; stale?: boolean }
 /** An attachment: tree node meta `blob` = dedup key hex into index `blobs` (SPEC 4.2, 5.12). */
@@ -69,7 +76,7 @@ export interface DiskHost {
   /** fetch and verify; throws with no side effect on any failed check */
   downloadBlob(ref: BlobRef, unverified?: boolean): Promise<Uint8Array>;
   /** test hook (null arms in mutants.test.ts): disable parts of the defence */
-  mutant?: Partial<Record<"headDiff" | "randomPeer" | "noStamps" | "noCas" | "noRedelete" | "deleteCreateRename" | "noMassGuard" | "noIntent" | "noMatGate" | "noBlobVerify" | "noPathJail" | "noInboundWipeGuard", boolean>>;
+  mutant?: Partial<Record<"headDiff" | "randomPeer" | "noStamps" | "noCas" | "noRedelete" | "deleteCreateRename" | "noMassGuard" | "noIntent" | "noMatGate" | "noBlobVerify" | "noPathJail" | "noInboundWipeGuard" | "directCaseRename" | "noSafeWrite" | "noEvictGuard", boolean>>;
 }
 
 interface FileRt { state: FileSyncState; settleT: unknown; flushT: unknown; flushFirst: number; holdT: unknown; gen: number; gov: { hist: Array<{ h: string; remoteBefore: number }>; delay: number; trips: number; last: number }; remoteSeq: number; blobFails?: number; echo?: boolean }
@@ -92,6 +99,8 @@ export class DiskPeer {
   stats = { writes: 0, ingests: 0, conflicts: 0, treeDeletes: 0, dropped: 0, held: 0 };
   /** docs whose remote trash or truncation the inbound breaker kept off the disk (AINV-04) */
   wipeHeld = new Set<string>();
+  /** P0-4: local deletes past the mass-delete guard, held unsent until shareDeletes() or undoDeletes() (relative paths) */
+  heldDel = new Set<string>();
   private wipe = { at: [] as Array<{ t: number; kind: "trash" | "zero" | "shrink"; bytes: number }>, trippedAt: 0 };
   private delBatch: { t: unknown; paths: Set<string>; creates: Set<string> } | null = null;
   private ownWrites = new Set<string>();
@@ -228,6 +237,35 @@ export class DiskPeer {
     const rel = this.rel(ev.path);
     if (rel === null && !(ev.kind === "rename" && ev.oldPath && this.rel(ev.oldPath) !== null)) return;
     if (rel !== null && CANARY_RE.test(rel)) { if (ev.kind !== "delete") this.foreignCanary(rel); return; }
+    if ((rel !== null && CASE_TMP_RE.test(rel)) || (ev.oldPath && CASE_TMP_RE.test(ev.oldPath))) return;   // P0-8: own case hop
+    if (!this.h.mutant?.noEvictGuard && this.h.kind === "folder" && rel !== null) {
+      // P0-8 iCloud eviction: ".Name.md.icloud" appearing (created, or Name.md renamed onto it) means Name.md was
+      // evicted, not deleted; the placeholder going away with Name.md back is a download
+      const of = this.placeholderOf(rel);
+      if (of !== null && ev.kind !== "delete") { if (this.h.resolve(of, false)) this.evict(of); return; }
+      if (of !== null) return;
+      if ((ev.kind === "create" || ev.kind === "modify" || ev.kind === "rename") && this.evicted.has(rel)) this.evicted.delete(rel);
+    }
+    if (!this.h.mutant?.noSafeWrite && this.h.kind === "folder") {
+      // P0-8 safe-write: a rename onto an artifact name (a.md -> a.md~, b.md -> b.md___jb_old___) holds the old path;
+      // a file back there within SAFE_WRITE_MS is an edit of the same doc, otherwise the delete goes through
+      const oldRel = ev.oldPath ? this.rel(ev.oldPath) : null;
+      if (ev.kind === "rename" && oldRel !== null && rel !== null && artifactName(rel) && !artifactName(oldRel)) {
+        if (!this.h.resolve(oldRel, false)) return;
+        const t0 = this.safeWrite.get(oldRel); if (t0) this.h.clock.clearTimeout(t0);
+        this.safeWrite.set(oldRel, this.h.clock.setTimeout(() => {
+          this.safeWrite.delete(oldRel);
+          void this.h.disk.read(this.abs(oldRel)).then((b) => { if (b === null && !this.detached) this.queueDelete(oldRel); }).catch(() => undefined);
+        }, SAFE_WRITE_MS));
+        return;
+      }
+      if (rel !== null && artifactName(rel)) return;                          // an artifact itself: never shared
+      if (ev.kind === "rename" && oldRel !== null && artifactName(oldRel)) {  // a temp renamed onto the name
+        if (rel === null) return;
+        this.endSafeWrite(rel); this.settle(rel); return;
+      }
+      if (rel !== null && (ev.kind === "create" || ev.kind === "modify")) this.endSafeWrite(rel);
+    }
     if (this.detached) return;
     if (ev.kind === "delete") { if (!this.h.resolve(rel!, false)) return; return this.queueDelete(rel!); }   // no live node: our own remote trash
     if (ev.kind === "rename" && ev.oldPath) {
@@ -253,7 +291,42 @@ export class DiskPeer {
     const p = this.h.relOf(id);
     if (p === undefined || p === rel || CANARY_RE.test(rel)) return rel;
     if (await this.h.disk.read(this.abs(p))) return rel;
-    try { await this.h.disk.rename(this.abs(rel), this.abs(p)); return p; } catch { return rel; }
+    try { await this.renameDisk(rel, p); return p; } catch { return rel; }
+  }
+  /** DiskPort.rename, and on a case-insensitive volume a rename that changes only case (or NFC/NFD spelling) takes a
+   *  hop through a temp name: the volume holds one slot for both names, so a direct rename meets "destination
+   *  exists" (Obsidian's Vault.rename) or is a no-op that keeps the old spelling. */
+  /** P0-8: notes whose bytes iCloud (or another provider) evicted on this device: nothing sent, nothing written */
+  evicted = new Set<string>();
+  /** "Notes/.n0.md.icloud" -> "Notes/n0.md"; null for any other name */
+  placeholderOf(rel: string): string | null {
+    const i = rel.lastIndexOf("/") + 1, m = /^\.(.+)\.icloud$/.exec(rel.slice(i));
+    return m ? rel.slice(0, i) + m[1] : null;
+  }
+  placeholder(rel: string) { const i = rel.lastIndexOf("/") + 1; return `${rel.slice(0, i)}.${rel.slice(i)}.icloud`; }
+  private evict(rel: string) {
+    this.evicted.add(rel);
+    this.delBatch?.paths.delete(rel); this.heldDel.delete(rel); this.endSafeWrite(rel);
+    const id = this.h.resolve(rel, false); if (!id) return;
+    const x = this.r(id); for (const k of ["settleT", "flushT"] as const) if (x[k]) { this.h.clock.clearTimeout(x[k]); x[k] = null; }
+  }
+  /** a missing note whose placeholder is on disk is evicted, not deleted */
+  private async isEvicted(rel: string): Promise<boolean> {
+    if (this.evicted.has(rel)) return true;
+    if (this.h.mutant?.noEvictGuard || this.h.kind !== "folder") return false;
+    if (await this.h.disk.read(this.abs(this.placeholder(rel))).catch(() => null)) { this.evict(rel); return true; }
+    return false;
+  }
+  private safeWrite = new Map<string, unknown>();
+  private endSafeWrite(rel: string) { const t = this.safeWrite.get(rel); if (t !== undefined) { this.h.clock.clearTimeout(t); this.safeWrite.delete(rel); } }
+  /** two spellings of one file on this volume (case or NFC/NFD apart on a case-insensitive volume) */
+  sameSlot(a: string, b: string) { return a !== b && !!this.h.disk.caseInsensitive && a.normalize("NFC").toLowerCase() === b.normalize("NFC").toLowerCase(); }
+  async renameDisk(fromRel: string, toRel: string) {
+    if (!this.sameSlot(fromRel, toRel) || this.h.mutant?.directCaseRename) return this.h.disk.rename(this.abs(fromRel), this.abs(toRel));
+    const i = toRel.lastIndexOf("/");
+    const tmp = `${toRel.slice(0, i + 1)}.obmp-case-${hex(C.H128(A(`${fromRel}\u0000${this.h.clock.now()}`)).slice(0, 4))}-${toRel.slice(i + 1)}`;
+    await this.h.disk.rename(this.abs(fromRel), this.abs(tmp));
+    try { await this.h.disk.rename(this.abs(tmp), this.abs(toRel)); } catch (e) { await this.h.disk.rename(this.abs(tmp), this.abs(fromRel)).catch(() => undefined); throw e; }
   }
   private settle(rel: string) {
     const id = this.h.resolve(rel, false);
@@ -273,11 +346,13 @@ export class DiskPeer {
     if (this.detached) return;
     const bytes = await this.h.disk.read(this.abs(rel));
     if (bytes === null) return;
+    // a held delete whose file is back at its own path (editor restore): out of the quarantine, remote edits flush to it
+    if (this.heldDel.delete(rel)) { const hid = this.h.resolve(rel, false); if (hid) this.scheduleFlush(hid); }
     const h = H(bytes);
     let id = this.h.resolve(rel, false);
     if (!id) {
       // new file: an external move (delete + create with the last written hash in one batch) keeps identity
-      if (this.delBatch) for (const p of this.delBatch.paths) { const pid = this.h.resolve(p, false); const sh = pid && this.shadows.get(hex(pid)); if (pid && sh && sh.H_w === h) { this.delBatch.paths.delete(p); this.h.treeMove(pid, rel); sh.path = rel; await this.saveShadow(pid); return; } }
+      for (const set of [this.delBatch?.paths, this.heldDel]) if (set) for (const p of set) { const pid = this.h.resolve(p, false); const sh = pid && this.shadows.get(hex(pid)); if (pid && sh && sh.H_w === h) { set.delete(p); this.h.treeMove(pid, rel); sh.path = rel; await this.saveShadow(pid); return; } }
       if (this.ownWrites.has(`${rel}:${h}`)) return;
       id = this.h.resolve(rel, true)!;
       this.rt.delete(`new:${rel}`);
@@ -292,6 +367,7 @@ export class DiskPeer {
     const sh = this.shadows.get(hex(id));
     if ((this.h.isBound(id) || x.echo) && !this.h.blobRef(id)) return this.echoSave(id, rel, bytes, h);
     if (!sh) return this.unknownBase(id, rel, bytes, h);
+    if (bytes.length === 0 && sh.size > 0 && this.h.kind === "folder" && !this.h.mutant?.noEvictGuard) { this.evict(rel); return; }   // P0-8: an evicted stub, not an edit
     if (h === sh.H_w && sh.stale) { x.state = "BEHIND"; this.scheduleFlush(id); return; }
     if (h === sh.H_w) { x.state = frKey(sh.F_w) === frKey(this.head(id)) ? "CLEAN" : "BEHIND"; if (x.state === "BEHIND") this.scheduleFlush(id); return; }
     // known version: own ring or a verified stamp
@@ -381,7 +457,9 @@ export class DiskPeer {
   ingest(id: DocId, rel: string, bytes: Uint8Array, h: string, baseIn?: Fr, restore = false): Promise<void> { return this.withDoc(id, () => this.ingestIn(id, rel, bytes, h, baseIn, restore)); }
   private async ingestIn(id: DocId, rel: string, bytes: Uint8Array, h: string, baseIn?: Fr, restore = false): Promise<void> {
     const x = this.r(id); x.state = "INGEST";
-    const text = this.h.blobRef(id) ? null : utf8Strict(bytes);   // once an attachment, always an attachment
+    // once an attachment, always an attachment; P0-8: an Excalidraw note is one too (its compressed-json line
+    // does not survive a line merge of two saves)
+    const text = this.h.blobRef(id) || (WHOLE_FILE_RE.test(rel) && !this.h.mutant?.noEvictGuard) ? null : utf8Strict(bytes);
     if (text === null) return this.ingestBlob(id, rel, bytes, h);
     if (this.g0Hold(id, rel)) return;
     const d = this.h.doc(id);
@@ -532,7 +610,7 @@ export class DiskPeer {
     if (this.detached) return;
     const x = this.r(id);
     if (x.state === "DETACHED" || x.state === "DRAFT" || x.state === "SETTLING" || x.state === "HOLD" || this.h.isBound(id)) return;
-    const rel = this.h.relOf(id); if (!rel || this.hidden(rel)) return;
+    const rel = this.h.relOf(id); if (!rel || this.hidden(rel) || this.heldDel.has(rel) || this.evicted.has(rel)) return;   // P0-4: a held delete stays off the disk; P0-8: nor into an evicted stub
     const ref = this.h.blobRef(id); if (ref) return this.flushBlob(id, rel, ref, x);
     if (this.vvEmpty(id) && !this.h.mutant?.noMatGate) return;  // materialization gate (6.8 item 2)
     if (this.g0Hold(id, rel)) return;
@@ -741,15 +819,60 @@ export class DiskPeer {
 
   // ---------- tree: deletes, mass-delete guard (ADR-06), remote moves ----------
   private queueDelete(rel: string) {
+    if (this.evicted.has(rel)) return;                                // P0-8: evicted, not deleted
+    if (this.heldDel.size) { this.heldDel.add(rel); return; }        // P0-4: while deletes are held, every later one joins them
     if (!this.delBatch) this.delBatch = { paths: new Set(), creates: new Set(), t: this.h.clock.setTimeout(() => { void this.endBatch(); }, BATCH_MS) };
     this.delBatch.paths.add(rel);
     const count = this.h.treeFiles().length;
     if (this.h.mutant?.noMassGuard) return;
-    if (this.delBatch.paths.size > Math.max(5, Math.ceil(0.10 * count))) { this.trip(`${this.delBatch.paths.size} of ${count} files vanished within ${BATCH_MS} ms`); return; }
+    if (this.delBatch.paths.size > Math.max(5, Math.ceil(0.10 * count))) { this.hold(); return; }
     // C38 / AINV-04: the second outbound window, 60 s, counts deletes already sent (a slow wipe in 2 s steps)
     const now = this.h.clock.now(); this.delSent = this.delSent.filter((t) => now - t < WIPE_MS);
-    const n = this.delSent.length + this.delBatch.paths.size, files = count + this.delSent.length;
-    if (n > Math.max(5, Math.ceil(0.10 * files))) this.trip(`${n} of ${files} files vanished within ${WIPE_MS / 1000} s`);
+    const n = this.delSent.length + this.delBatch.paths.size;
+    if (n > Math.max(5, Math.ceil(0.10 * (count + this.delSent.length)))) this.hold();
+  }
+  /** P0-4 (replaces the ERR_MASS_DELETE detach for a live wipe): the batch's deletes move to a local quarantine.
+   *  Nothing is sent; the share stays attached; the user picks Share delete (shareDeletes) or Undo (undoDeletes). */
+  private async rootExists(): Promise<boolean> {
+    const ex = this.h.disk.exists; if (!ex) return false;
+    try { return await ex.call(this.h.disk, this.h.rootPath); } catch { return false; }
+  }
+  private hold() {
+    const b = this.delBatch; this.delBatch = null;
+    if (b?.t) this.h.clock.clearTimeout(b.t);
+    for (const p of b?.paths ?? []) this.heldDel.add(p);
+    this.h.alert("MASS_DELETE_HELD", `${this.heldDel.size} files deleted on this device; deletes held, not sent. Share delete or Undo.`);
+  }
+  heldDeletes(): string[] { return [...this.heldDel].sort(); }
+  /** Send the held deletes (each path still missing from disk; one that came back is kept). */
+  async shareDeletes(): Promise<number> {
+    const l = [...this.heldDel]; this.heldDel.clear(); let n = 0;
+    if (this.detached) return 0;
+    for (const rel of l) {
+      const id = this.h.resolve(rel, false); if (!id) continue;
+      if (await this.h.disk.read(this.abs(rel))) continue;
+      if (await this.isEvicted(rel)) continue;
+      this.h.treeTrash(id); this.stats.treeDeletes++; n++;
+      this.shadows.delete(hex(id)); await this.sdel("shadow", this.skey(id)).catch(() => undefined);
+    }
+    await this.saveIndex();
+    return n;
+  }
+  /** Write every held file back from the CRDT (attachments fetched again), byte for byte what the share holds. */
+  async undoDeletes(): Promise<number> {
+    const l = [...this.heldDel]; this.heldDel.clear(); let n = 0;
+    if (this.detached) return 0;
+    for (const rel of l) {
+      const id = this.h.resolve(rel, false); if (!id) continue;
+      if (await this.h.disk.read(this.abs(rel))) continue;
+      // the shadow names bytes no longer on disk: drop it, so the write is a create (expect null), not a "moved" CAS miss
+      this.shadows.delete(hex(id)); await this.sdel("shadow", this.skey(id)).catch(() => undefined);
+      const x = this.r(id); if (x.settleT) { this.h.clock.clearTimeout(x.settleT); x.settleT = null; }
+      if (x.state !== "DETACHED") x.state = "BEHIND";
+      await this.flush(id); n++;
+    }
+    await this.saveIndex();
+    return n;
   }
   /** times of deletes sent in the last WIPE_MS (the 60 s outbound window) */
   private delSent: number[] = [];
@@ -758,6 +881,7 @@ export class DiskPeer {
     for (const rel of b.paths) {
       const id = this.h.resolve(rel, false); if (!id) continue;
       if (await this.h.disk.read(this.abs(rel))) continue;      // came back (editor save, move back)
+      if (await this.isEvicted(rel)) continue;                    // P0-8: a placeholder took its place
       this.h.treeTrash(id); this.stats.treeDeletes++; this.delSent.push(this.h.clock.now());
       this.shadows.delete(hex(id)); await this.sdel("shadow", this.skey(id)).catch(() => undefined);
     }
@@ -790,9 +914,9 @@ export class DiskPeer {
       if (sh && sh.path !== rel && !CANARY_RE.test(rel)) {
         const from = this.abs(sh.path), to = this.abs(rel);
         const cur = await this.h.disk.read(from);
-        if (cur !== null && !(await this.h.disk.read(to))) {
+        if (cur !== null && (this.sameSlot(sh.path, rel) || !(await this.h.disk.read(to)))) {   // P0-8: one slot, not a clash
           if (this.h.mutant?.deleteCreateRename) { await this.h.disk.trash(from); await this.h.disk.process(to, null, cur); }
-          else await this.h.disk.rename(from, to);
+          else await this.renameDisk(sh.path, rel);
         }
         sh.path = rel; await this.saveShadow(id);
       } else if (this.h.blobRef(id)?.key !== undefined && sh?.blob !== this.h.blobRef(id)!.key && this.r(id).state !== "FLUSH" && !this.r(id).flushT) {
@@ -847,36 +971,48 @@ export class DiskPeer {
       for (const f of files) {
         const rel = this.rel(f.path); if (rel === null) continue;
         if (CANARY_RE.test(rel)) { this.bootCanaries.push(rel); continue; }
+        if (this.h.kind === "folder" && artifactName(rel) && !this.h.mutant?.noSafeWrite) continue;   // P0-8: never shared
+        const hop = CASE_TMP_RE.exec(rel);
+        if (hop) {   // P0-8: a case hop cut short (crash): back to its target name, unless that name is taken
+          const to = rel.slice(0, hop.index + hop[1]!.length) + hop[2]!;
+          if (!(await this.h.disk.read(this.abs(to)))) { try { await this.h.disk.rename(this.abs(rel), this.abs(to)); seen.add(to); await this.classify(to, true); } catch { /* left for the next scan */ } }
+          continue;
+        }
         seen.add(rel);
         await this.classify(rel, true);
       }
       // files the tree has, the disk lacks: either never written (materialize) or deleted while closed
       const vanished: string[] = [];
-      for (const { rel, id } of this.h.treeFiles()) if (!seen.has(rel) && !CANARY_RE.test(rel) && !this.hidden(rel)) { if (this.shadows.has(hex(id))) vanished.push(rel); else if (!this.vvEmpty(id)) { this.r(id).state = "BEHIND"; this.scheduleFlush(id); } }
-      // ADR-06: a share root that is missing (nothing listed under it while files were on disk) trips at any size
-      if (this.h.kind === "folder" && vanished.length && !seen.size) { this.trip(`share root ${this.h.rootPath} is missing: ${vanished.length} files gone`); return; }
-      for (const rel of vanished) { this.queueDelete(rel); if (this.detached) break; }
+      for (const { rel, id } of this.h.treeFiles()) if (!seen.has(rel) && !CANARY_RE.test(rel) && !this.hidden(rel) && !(this.h.kind === "folder" && artifactName(rel) && !this.h.mutant?.noSafeWrite)) { if (this.shadows.has(hex(id))) vanished.push(rel); else if (!this.vvEmpty(id)) { this.r(id).state = "BEHIND"; this.scheduleFlush(id); } }
+      // ADR-06: a share root that is missing (nothing listed under it while files were on disk) trips at any size; a
+      // root still there with every file gone is a mass delete like any other: held below (design-gate C18, C23)
+      if (this.h.kind === "folder" && vanished.length && !seen.size && !(await this.rootExists())) { this.trip(`share root ${this.h.rootPath} is missing: ${vanished.length} files gone`); return; }
+      for (const rel of vanished) if (!(await this.isEvicted(rel))) this.queueDelete(rel);
     } finally { this.scanning = false; }
   }
 
-  // ---------- dual-channel canary (6.10, ADR-17) ----------
-  /** canaries listed by the cold-start scan, judged once this device's own canary name is known */
+  // ---------- dual-channel detection (6.10, ADR-17; P0-5) ----------
+  /** legacy canaries listed by the cold-start scan */
   private bootCanaries: string[] = [];
-  /** This device's canary name persists per share, so a restart reuses it (no new file each boot). */
+  /** The legacy canary name this device wrote (0.1.x), so its own file is not taken for a foreign one. */
   async loadCanary() { const b = await this.sget("shadow", `${this.h.room}:canary`).catch(() => null); if (b) this.canary = utf8(b); }
-  async writeCanary(random: (n: number) => Uint8Array) {
-    if (this.h.kind !== "folder") return;
-    if (!this.canary) { this.canary = `.obmp-canary-${hex(random(8))}.md`; await this.sput("shadow", `${this.h.room}:canary`, A(this.canary)).catch(() => undefined); }
-    if (this.bootCanaries.some((r) => r.slice(r.lastIndexOf("/") + 1) === this.canary)) return;
-    const body = A(`obsidian-multiplayer canary ${b64u(random(6))}\n`);
-    await this.h.disk.process(this.abs(this.canary), null, body).catch(() => undefined);
+  /** P0-5: no canary file is written any more. Obsidian Sync skips dot-files, so a .obmp-canary-*.md never crossed and
+   *  never told a Sync user anything; dual mode comes from the plugin reading Sync's own settings (setDual). Each legacy
+   *  canary the scan listed is judged (a foreign one still means a second channel copied it), then trashed. */
+  async cleanCanaries() {
+    const l = this.bootCanaries; this.bootCanaries = [];
+    for (const r of l) { this.foreignCanary(r); await this.h.disk.trash(this.abs(r)).catch(() => undefined); }
+    if (this.canary) { this.canary = ""; await this.sdel("shadow", `${this.h.room}:canary`).catch(() => undefined); }
   }
-  /** After the scan and the own canary: any other canary seen at boot means a second sync channel (6.10). */
-  judgeBootCanaries() { const l = this.bootCanaries; this.bootCanaries = []; for (const r of l) this.foreignCanary(r); }
+  /** P0-5: the plugin found Obsidian Sync covering this share (enabled, a remote vault, the folder not excluded). */
+  setDual(on: boolean) { this.dualSync = on; this.dual = on || this.dualSeen; }   // design-gate U4: off turns it off
+  /** P0-5: dual from Sync's settings (setDual) and from a foreign legacy canary seen on disk (kept for the session) */
+  private dualSync = false;
+  private dualSeen = false;
   private foreignCanary(rel: string) {
     const name = rel.slice(rel.lastIndexOf("/") + 1);
     if (name === this.canary || this.dual) return;
-    this.dual = true;
+    this.dualSeen = true; this.dual = true;
     this.h.alert("DUAL_CHANNEL", "Obsidian Sync also syncs this folder. Exclude it in Sync settings for the cleanest result.", this.abs(rel));
   }
 }

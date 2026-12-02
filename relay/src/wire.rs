@@ -340,6 +340,8 @@ pub fn parse_auth_response(b: &[u8]) -> Result<AuthResponse, u16> {
 pub struct ClientOp<'a> {
     pub op_id: [u8; 16],
     pub cap_id: [u8; 16],
+    pub last_seq: u64,
+    pub chain16: [u8; 16],
     pub parents: Vec<[u8; 32]>,
     pub nonce: &'a [u8],
     pub ct_tag: &'a [u8],
@@ -351,6 +353,8 @@ pub fn parse_client_op(b: &[u8]) -> Result<ClientOp<'_>, u16> {
     let mut r = Rd::new(b);
     let op_id = a16(r.take(16)?);
     let cap_id = a16(r.take(16)?);
+    let last_seq = r.u64()?;
+    let chain16 = a16(r.take(16)?);
     let n = r.u8()? as usize;
     if n > 8 {
         return Err(err::BAD_FRAME);
@@ -372,18 +376,20 @@ pub fn parse_client_op(b: &[u8]) -> Result<ClientOp<'_>, u16> {
     let t_commit = r.take(32)?;
     let sig = r.take(64)?.try_into().unwrap();
     r.end()?;
-    Ok(ClientOp { op_id, cap_id, parents, nonce, ct_tag, t_commit, sig })
+    Ok(ClientOp { op_id, cap_id, last_seq, chain16, parents, nonce, ct_tag, t_commit, sig })
 }
 
 impl ClientOp<'_> {
     pub fn aad(&self, ftype: u8, room_id: &[u8; 32], epoch: u32) -> Vec<u8> {
-        let mut a = Vec::with_capacity(71 + 32 * self.parents.len());
-        a.push(1);
+        let mut a = Vec::with_capacity(95 + 32 * self.parents.len());
+        a.push(2);
         a.push(ftype);
         a.extend_from_slice(room_id);
         a.extend_from_slice(&epoch.to_be_bytes());
         a.extend_from_slice(&self.op_id);
         a.extend_from_slice(&self.cap_id);
+        a.extend_from_slice(&self.last_seq.to_be_bytes());
+        a.extend_from_slice(&self.chain16);
         a.push(self.parents.len() as u8);
         for p in &self.parents {
             a.extend_from_slice(p);

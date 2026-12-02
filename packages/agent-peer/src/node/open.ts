@@ -4,13 +4,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
-import { createEngine } from "../../../core/src/engine.js";
+import { claimLink, createEngine } from "../../../core/src/engine.js";
 import type { Engine, ShareHandle } from "../../../core/src/ports.js";
 import { parseInvite } from "../../../core/src/crypto/obre1.js";
 import { decodeCapCert } from "../../../core/src/wire/index.js";
 import { b64u } from "../../../core/src/util/bytes.js";
 import { ObreSyncBackend } from "../backend/obre.js";
 import { err } from "../errors.js";
+import { keyPath, loadAliasKey, storeKey } from "../keystore.js";
 import type { Mutants } from "../mutants.js";
 import { NodeDiskPort, nodeClock, nodeKeyPort, nodeRandom, nodeStorePort, nodeTransport } from "./ports.js";
 
@@ -20,7 +21,7 @@ const ROOT = "share";
 
 export interface ObreOpen { backend: ObreSyncBackend; engine: Engine; share: ShareHandle; disk: NodeDiskPort; dir: string; dispose(): Promise<void> }
 
-export async function openObre(o: { alias: string; key: string; home: string; slug: string; relay?: string; dir?: string; mutant?: Mutants; onSocket?: () => void; joinTimeoutMs?: number }): Promise<ObreOpen> {
+export async function openObre(o: { alias: string; key: string; home: string; slug: string; relay?: string; dir?: string; mutant?: Mutants; onSocket?: () => void; joinTimeoutMs?: number; onKey?: (k: string) => void }): Promise<ObreOpen> {
   let inv;
   try { inv = parseInvite(o.key); } catch { throw err("KEY_REJECTED", "not an Obsidian Multiplayer key (expected a link with #v1. or an i1. invite)"); }
   const leaf = decodeCapCert(inv.body.certs[0]!);
@@ -36,14 +37,15 @@ export async function openObre(o: { alias: string; key: string; home: string; sl
   const unlock = acquireStateLock(state);
   try { rebuildIfDiverged(state, dir, o.dir !== undefined); } catch (e) { unlock(); throw e; }
   const disk = new NodeDiskPort(dir, ROOT);
+  const transport = nodeTransport({ onSocket: o.onSocket });
   const engine = createEngine({
-    disk, transport: nodeTransport({ onSocket: o.onSocket }), keys: nodeKeyPort(path.join(state, "keys")), store: nodeStorePort(path.join(state, "store")),
+    disk, transport, keys: nodeKeyPort(path.join(state, "keys")), store: nodeStorePort(path.join(state, "store")),
     clock: nodeClock, random: nodeRandom, platform: "node", relayUrl: wsBase(o.relay || DEFAULT_RELAY), deviceName: o.slug, agent: o.slug,
   });
   const dispose = async () => { await engine.dispose().catch(() => undefined); unlock(); };
   let share: ShareHandle;
   try {
-    share = await engine.mountShare(o.key, ROOT);
+    share = await engine.mountShare(await openedKey(o, transport), ROOT);
     if (share.state === "offline") await engine.resume();   // a share restored from saved state reconnects on resume (as the plugin's start)
     await waitLive(engine, share, o.joinTimeoutMs ?? 20_000, o.relay || DEFAULT_RELAY);
   } catch (e) {
@@ -65,6 +67,21 @@ export async function openObre(o: { alias: string; key: string; home: string; sl
 }
 
 const DIVERGED_MARK = "DIVERGED";
+
+/** B5: an unopened Editor key is a single-use link. The first use of an alias opens it once, and the opened key (real
+ *  kEpoch and link seed) replaces the stored one, so mount, one-shot commands and mcp (each its own engine state) all
+ *  reuse it. When the box is already spent: a concurrent first use may have stored the opened key; otherwise the
+ *  original key goes to mountShare, which returns a share restored from saved state and refuses a fresh one. */
+async function openedKey(o: { alias: string; key: string; home: string; relay?: string; onKey?: (k: string) => void }, t: ReturnType<typeof nodeTransport>): Promise<string> {
+  const stored = () => { try { return loadAliasKey(o.home, o.alias); } catch { return null; } };
+  let key: string;
+  try { key = await claimLink(t, wsBase(o.relay || DEFAULT_RELAY), o.key); } catch { const now = stored(); return now && now !== o.key ? (o.onKey?.(now), now) : o.key; }
+  if (key !== o.key) {
+    o.onKey?.(key);
+    if (fs.existsSync(keyPath(o.home, o.alias)) && stored() === o.key) storeKey(o.home, o.alias, key, true);
+  }
+  return key;
+}
 
 /** C8 (SPEC 2.6): a replica the room refused an own entry from rebuilds from the room (checkpoint plus accepted log):
  *  its saved engine state goes, and with it the refused change and the replica peer. The cache folder is only a

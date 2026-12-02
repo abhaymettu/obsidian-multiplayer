@@ -1,9 +1,14 @@
-// Diff ALGO = 1 (SPEC 6.4): line histogram anchors, then Myers on Unicode scalar values per hunk (D_MAX = 4096),
-// ties to the earliest position, equal runs shorter than 3 scalars absorbed, no wall-clock timeouts.
+// Diff ALGO = 2 (SPEC 6.4 ALGO = 1 plus line-boundary trims): common prefix and suffix are trimmed only in whole
+// lines, then line histogram anchors, then Myers on Unicode scalar values per hunk (D_MAX = 4096), ties to the earliest
+// position, equal runs shorter than 3 scalars absorbed, no wall-clock timeouts.
+// ALGO = 1 trimmed the suffix mid-line, so two swapped lines lost their shared tail before anchoring and the edit
+// came out as character splices across both lines ("alpha line\nbeta line\n" -> swapped gave alph/bet splices); a
+// concurrent edit then merged onto the wrong line. ALGO enters the ingest peer hash (5.14), so the change of output
+// is a new ALGO: two builds never write different ops under one derived peer.
 // Output: splices in UTF-16 offsets of `base`, sorted end to start (apply in that order in one commit).
 import type { Splice } from "../ports.js";
 
-export const ALGO = 1, D_MAX = 4096, ABSORB = 3;
+export const ALGO = 2, D_MAX = 4096, ABSORB = 3;
 
 interface Edit { a0: number; a1: number; b0: number; b1: number }   // scalar index ranges: replace a[a0,a1) with b[b0,b1)
 
@@ -74,17 +79,30 @@ function backtrack(trace: Int32Array[], off: number, d: number, n: number, m: nu
   }
   return edits;
 }
-/** Slide pure inserts and pure deletes to the earliest equivalent position. */
+/** Slide pure inserts and pure deletes to the earliest equivalent position. A whole-line edit (starts a line, its
+ *  text ends with "\n") stops at the earliest position where it is still whole lines: sliding "alpha line\n" left
+ *  across a shared " line\n" tail would cut both lines and the edit would read as a change to the line above. */
 function slideLeft(e: Edit, a: string[], b: string[], floorA: number) {
-  if (e.a0 === e.a1) { while (e.a0 > floorA && e.b1 > e.b0 && a[e.a0 - 1] === b[e.b1 - 1]) { e.a0--; e.a1--; e.b0--; e.b1--; } }
-  else if (e.b0 === e.b1) { while (e.a0 > floorA && a[e.a0 - 1] === a[e.a1 - 1]) { e.a0--; e.a1--; e.b0--; e.b1--; } }
+  const s = e.a0 === e.a1 ? b : e.b0 === e.b1 ? a : null; if (!s) return;
+  const lo = s === b ? e.b0 : e.a0, hi = s === b ? e.b1 : e.a1;   // the moved text is s[lo - k, hi - k)
+  const aligned = (k: number) => (e.a0 - k === 0 || a[e.a0 - k - 1] === "\n") && s[hi - k - 1] === "\n";
+  const lines = aligned(0);
+  let k = 0, best = 0;
+  while (e.a0 - k > floorA && hi > lo && a[e.a0 - k - 1] === s[hi - k - 1]) { k++; if (!lines || aligned(k)) best = k; }
+  e.a0 -= best; e.a1 -= best; e.b0 -= best; e.b1 -= best;
 }
 
-export function diffAlgo1(base: string, disk: string): Splice[] {
+/** `absorb`: merge equal runs shorter than this between edits (ABSORB for the ingest diff; merge3 retries with 0). */
+export function diffAlgo1(base: string, disk: string, absorb = ABSORB): Splice[] {
   const a = Array.from(base), b = Array.from(disk);
-  // common prefix and suffix first
+  // common prefix and suffix first, in whole lines only: the prefix ends after a "\n" (or is empty) and the suffix
+  // starts a line on both sides (or is empty), so a line is either untouched or wholly inside a hunk with its anchors
   let p = 0; while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  if (p < a.length || p < b.length) while (p > 0 && a[p - 1] !== "\n") p--;
   let sa = a.length, sb = b.length; while (sa > p && sb > p && a[sa - 1] === b[sb - 1]) { sa--; sb--; }
+  // a[sa..] === b[sb..]: moving both right keeps them equal; stop where both sides start a line
+  const lineStart = (s: string[], i: number) => i === 0 || s[i - 1] === "\n";
+  while (sa < a.length && !(lineStart(a, sa) && lineStart(b, sb))) { sa++; sb++; }
   const hunks: Array<[number, number, number, number]> = [];
   let ca = p, cb = p;
   for (const [x0, x1, y0, y1] of anchors(a.slice(0, sa), b.slice(0, sb))) {
@@ -92,19 +110,35 @@ export function diffAlgo1(base: string, disk: string): Splice[] {
     hunks.push([ca, x0, cb, y0]); ca = x1; cb = y1;
   }
   hunks.push([ca, sa, cb, sb]);
+  // every hunk now starts and ends on line boundaries. A two-sided hunk holding a moved line (its text is a line on
+  // the other side too, so anchors could not pair it) is diffed in lines first: regions with a moved line become
+  // whole-line edits, the rest keep the scalar Myers (a real edit inside a line stays a small splice)
+  const lineSet = (s: string[]) => new Set(lines(s).map(([x, y]) => s.slice(x, y).join("")));
+  let la: Set<string> | null = null, lb: Set<string> | null = null;
   let edits: Edit[] = [];
+  const scalar = (x0: number, x1: number, y0: number, y1: number) => edits.push(...(myers(a, x0, x1, b, y0, y1) ?? [{ a0: x0, a1: x1, b0: y0, b1: y1 }]));
   for (const [x0, x1, y0, y1] of hunks) {
     if (x0 === x1 && y0 === y1) continue;
-    const e = myers(a, x0, x1, b, y0, y1) ?? [{ a0: x0, a1: x1, b0: y0, b1: y1 }];
-    edits.push(...e);
+    if (x0 === x1 || y0 === y1) { scalar(x0, x1, y0, y1); continue; }
+    la ??= lineSet(a); lb ??= lineSet(b);
+    const ra = lines(a.slice(x0, x1)).map(([u, v]) => [x0 + u, x0 + v] as const), rb = lines(b.slice(y0, y1)).map(([u, v]) => [y0 + u, y0 + v] as const);
+    const ta = ra.map(([u, v]) => a.slice(u, v).join("")), tb = rb.map(([u, v]) => b.slice(u, v).join(""));
+    if (!ta.some((t) => lb!.has(t)) && !tb.some((t) => la!.has(t))) { scalar(x0, x1, y0, y1); continue; }
+    const le = myers(ta, 0, ta.length, tb, 0, tb.length) ?? [{ a0: 0, a1: ta.length, b0: 0, b1: tb.length }];
+    const at = (r: ReadonlyArray<readonly [number, number]>, i: number, end: number) => (i < r.length ? r[i]![0] : end);
+    for (const l of le) {
+      const s0 = at(ra, l.a0, x1), s1 = at(ra, l.a1, x1), t0 = at(rb, l.b0, y1), t1 = at(rb, l.b1, y1);
+      const moved = ta.slice(l.a0, l.a1).some((t) => lb!.has(t)) || tb.slice(l.b0, l.b1).some((t) => la!.has(t));
+      if (moved || s0 === s1 || t0 === t1) edits.push({ a0: s0, a1: s1, b0: t0, b1: t1 }); else scalar(s0, s1, t0, t1);
+    }
   }
-  // absorb equal runs shorter than ABSORB scalars between edits
+  // absorb equal runs shorter than `absorb` scalars between edits (touching edits always join: one splice per point)
   edits.sort((x, y) => x.a0 - y.a0);
   { let floor = 0; for (const ed of edits) { slideLeft(ed, a, b, floor); floor = ed.a1; } }
   const merged: Edit[] = [];
   for (const e of edits) {
     const last = merged[merged.length - 1];
-    if (last && e.a0 - last.a1 < ABSORB && e.a0 - last.a1 === e.b0 - last.b1) { last.a1 = e.a1; last.b1 = e.b1; }
+    if (last && e.a0 - last.a1 < Math.max(1, absorb) && e.a0 - last.a1 === e.b0 - last.b1) { last.a1 = e.a1; last.b1 = e.b1; }
     else merged.push({ ...e });
   }
   edits = merged;

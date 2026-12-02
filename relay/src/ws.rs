@@ -297,8 +297,11 @@ pub async fn run(sh: Arc<Shared>, mut ws: WebSocket, room_id: [u8; 32], mut guar
                         let code = if a.role < need { Some(err::WS_CAPABILITY_DENIED) } else {
                             match wire::parse_client_op(body) {
                                 Err(c) => Some(c),
-                                Ok(op) if op.cap_id != a.cap_id => Some(err::WS_CAPABILITY_DENIED),
                                 Ok(_) if !op_bucket.take() => Some(err::RATE_LIMITED),
+                                // P0-3 tail recovery: a member may carry another member's signed op bytes
+                                // verbatim. The op is self-authenticating, so the room actor validates those
+                                // against the author's stored chain; same-cap ops verify here as before.
+                                Ok(op) if op.cap_id != a.cap_id => None,
                                 Ok(op) => if sig::verify(&a.subject_pub, &op.sig_msg(h.ftype, &room_id, h.epoch), &op.sig) { None } else { Some(err::AUTH_FAILED) },
                             }
                         };

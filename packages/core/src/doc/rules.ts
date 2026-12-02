@@ -241,6 +241,21 @@ export function jailDisk<D extends { list(p: string): unknown; read(p: string): 
     process: (p: string, h: Uint8Array | null, n: Uint8Array) => { ok(p); return disk.process(p, h, n); },
     rename: (a: string, b: string) => { ok(a); ok(b); return disk.rename(a, b); },
     trash: (p: string) => { ok(p); return disk.trash(p); },
+    ...(typeof (disk as { exists?: unknown }).exists === "function" ? { exists: (p: string) => { ok(p); return (disk as unknown as { exists(p: string): Promise<boolean> }).exists(p); } } : {}),
+  });
+}
+/**
+ * P0-8 (G2.3): on a volume that treats the NFC and NFD spellings of a name as one file (APFS), the OS may hand back
+ * either spelling of the same file, so every path the port reports is put in NFC below the share root before the
+ * disk peer sees it: the tree stores NFC names and one note never becomes two docs. Writes go through the NFC path
+ * and the volume keeps its own spelling of an existing file. A byte-exact volume (ext4, NTFS) is left as is: there
+ * the two spellings are two files.
+ */
+export function nfcDisk<D extends { list(p: string): Promise<Array<{ path: string; size: number; mtimeNs: bigint }>>; watch(cb: (ev: { kind: "create" | "modify" | "delete" | "rename"; path: string; oldPath?: string }) => void): () => void }>(disk: D, root: () => string): D {
+  const nfc = (p: string) => { const r = root(); return p.startsWith(r + "/") ? r + "/" + p.slice(r.length + 1).normalize("NFC") : p; };
+  return Object.assign(Object.create(disk) as D, {
+    list: async (p: string) => (await disk.list(p)).map((f) => ({ ...f, path: nfc(f.path) })),
+    watch: (cb: Parameters<D["watch"]>[0]) => disk.watch((ev) => cb({ ...ev, path: nfc(ev.path), ...(ev.oldPath === undefined ? {} : { oldPath: nfc(ev.oldPath) }) })),
   });
 }
 export { DEFAULT_IGNORES, ignoredByDefault } from "./ignore.js";

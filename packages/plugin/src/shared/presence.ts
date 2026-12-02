@@ -4,6 +4,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { b64uDecode } from "./b64u";
 import { spellBidi } from "./shield";
+import type { PolicyView } from "@obsidian-mp/core";
 
 export const SHAPES = ["circle", "square", "triangle", "diamond", "pentagon", "hexagon", "star", "cross"] as const;
 export type ShapeName = (typeof SHAPES)[number];
@@ -157,4 +158,21 @@ export function avatarEl(doc: Document, p: PeerView): HTMLElement {
   const t = el.querySelector(".obmp-badge-text");
   if (t) t.textContent = p.agent ? "AI" : badgeText(p);
   return el;
+}
+
+/** Presence is self-described. A cap that is an agent in the policy doc is drawn as that agent, under the policy name. */
+export function trustPresence<P extends { capIdB64u: string; name?: string; agent?: boolean }>(peers: P[], policy: PolicyView): P[] {
+  const agents = new Map(policy.agents.map((a) => [a.capIdB64u, a] as const));
+  return peers.map((p) => {
+    const a = agents.get(p.capIdB64u);
+    return a ? { ...p, agent: true, name: a.name } : p;
+  });
+}
+
+/** vault path of an op path: core names folder-share files `<root>/<rel>`; a bare relative path joins the root */
+export function vaultPathFor(root: string, path: string | undefined): string {
+  const p = path ?? "";
+  if (!p || /\.(md|canvas|base)$/i.test(root) || p === root) return root;
+  if (p.startsWith(root + "/")) return p;
+  return `${root}/${p.replace(/^\/+/, "")}`;
 }

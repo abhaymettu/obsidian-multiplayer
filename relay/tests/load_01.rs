@@ -9,6 +9,7 @@ use std::time::Duration;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn load_01_envelope() {
+    let _serial = timing_lock();
     let secs: u64 = std::env::var("LOAD01_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
     let dur = Duration::from_secs(secs);
     let menv = mutant_env();

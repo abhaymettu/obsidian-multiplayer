@@ -46,7 +46,7 @@ describe("KILL-06 revocation, back-dating, read-only guest", () => {
     const errorsFor = (from: number) => relay.stats.errors.slice(from).map((e) => e.code);
     const wipeUpdate = () => { const d = new LoroDoc(); d.import((sb as unknown as { docs: { get(id: Uint8Array): LoroDoc } }).docs.get(noteDocId).export({ mode: "snapshot" })); const v = d.oplogVersion(); const t = d.getText("body"); t.delete(0, t.length); d.commit(); const u = d.export({ mode: "update", from: v }); d.free(); return u; };
     const forge = (keys: C.EpochKeys, seed: Uint8Array, capId: Uint8Array, parents: Uint8Array[] = []) =>
-      C.buildOp({ ftype: W.FT.OP_DELTA, roomId, keys, authorSeed: seed, capId, parents, opId: rnd(16, parents.length + capId[0]!), plain: C.opPlain(noteDocId, 1, wipeUpdate()), hedger: new C.Hedger(rnd(32, 9), { fill: (b: Uint8Array) => b.set(rnd(b.length, 5)) }) }).body;
+      C.buildOp({ ftype: W.FT.OP_DELTA, roomId, keys, authorSeed: seed, capId, lastSeq: 0n, chain16: new Uint8Array(16), parents, opId: rnd(16, parents.length + capId[0]!), plain: C.opPlain(noteDocId, 1, wipeUpdate()), hedger: new C.Hedger(rnd(32, 9), { fill: (b: Uint8Array) => b.set(rnd(b.length, 5)) }) }).body;
     const injectIntoBob = async (body: Uint8Array, epoch: number) => {
       const seq = rb.head.seq + 1n;
       await rb.onEntry({ seq, prevChainHash: rb.head.hash, chainHash: C.chainHash(rb.head.hash, seq, epoch, W.FT.OP_DELTA, body), tsMs: BigInt(clock.now()), entryType: W.FT.OP_DELTA, epoch, entry: body });

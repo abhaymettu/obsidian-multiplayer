@@ -41,7 +41,7 @@ export class Redactor {
       try {
         const inv = parseInvite(frag);
         this.registerBytes(inv.body.kEpoch);
-        if (inv.body.linkSeed) this.registerBytes(inv.body.linkSeed);
+        if (inv.body.linkSeed && inv.body.linkSeed.some((b) => b !== 0)) this.registerBytes(inv.body.linkSeed);
       } catch { /* not a decodable OBRE-1 link: literals above still match */ }
     }
   }

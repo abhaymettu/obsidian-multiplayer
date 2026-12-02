@@ -6,6 +6,7 @@ registerHooks({
   resolve(spec, ctx, next) {
     // the Obsidian API exists only inside the app: tests get a small stand-in (test/obsidian-stub.ts)
     if (spec === "obsidian") return next(new URL("./obsidian-stub.ts", import.meta.url).href, ctx);
+    if (spec === "obmp:engine-payload") return next(new URL("./obmp-engine-payload-stub.ts", import.meta.url).href, ctx);
     if (spec.startsWith(".") && ctx.parentURL && !/\.[cm]?[jt]s$/.test(spec)) {
       const u = new URL(spec + ".ts", ctx.parentURL);
       if (existsSync(fileURLToPath(u))) return next(u.href, ctx);

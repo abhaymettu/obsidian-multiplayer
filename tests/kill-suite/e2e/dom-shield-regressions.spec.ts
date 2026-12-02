@@ -3,7 +3,7 @@
 //      and held it again, with a fresh chip).
 // C43 + U4: a live canvas edit re-renders card text; the observer pills bidi controls in the new card, also in a shared
 //      canvas whose shield is off (pills follow the share, the shield only gates media).
-// C39: the plugin's own views spell bidi controls in names: the share modal's agent row and the people row.
+// C39: the plugin's own views spell bidi controls in names: the share modal's people row (agent rows left the plugin in PKT-3).
 // Guest half: the Web Guest's title spells bidi controls in the note name.
 import { test, expect } from "./fixtures/test";
 import { test as ptest, type Page } from "@playwright/test";
@@ -25,7 +25,7 @@ async function share(page: Page, folder: string, agentName?: string): Promise<st
   await page.waitForFunction(([r, id]) => (window as any).app.plugins.plugins[id].ctrl.roomState(r) === "live", [room, PL] as const, { timeout: 30_000 });
   if (agentName) {
     await page.evaluate(
-      ([r, id, name]) => (window as any).app.plugins.plugins[id].ctrl.addAgent(r, { name, mode: "editor", expiry: "24h", runsOn: "Elsewhere", client: "Claude Code" }),
+      ([r, id, name]) => (async (c, r, n, m) => ({ key: await c.handle(r).makeAgentKey({ name: n, slug: String(n).toLowerCase().replace(/[^a-z0-9]+/g, "-"), role: m === "read" ? 1 : 3, expiresInS: 86400, mode: m }) }))((window as any).app.plugins.plugins[id].ctrl, r, name, "editor"),
       [room, PL, agentName] as const,
     );
     await page.waitForFunction(([r, id]) => (window as any).app.plugins.plugins[id].ctrl.shieldOn(r) === true, [room, PL] as const, { timeout: 15_000 });
@@ -119,6 +119,38 @@ test("@obsidian C38: Load in reading view and Canvas stays loaded; the shield's 
   }
 });
 
+// design-gate U1: the DOMPurify hook holds media for every view while a shielded share is open; an unshared note
+// gets its media back (no chip, src in place, the request goes out as it would without the plugin).
+test("@obsidian U1: a private note's HTML image loads while a shielded share is open in another pane", async ({ obsidian }) => {
+  const hp = await startHoneypot();
+  const relay = await startRelay("http://127.0.0.1:1");
+  try {
+    const { page } = await obsidian({
+      name: "dom-u1",
+      files: { "Shared/Plain.md": "# Plain\n", "Private/Pic.md": `# Pic\n\n<img src="${hp.origin}/private.png">\n` },
+      pluginData: { relayUrl: relay.httpUrl, displayName: "Alice", initials: "AL", shares: [] },
+    });
+    await openFile(page, "Shared/Plain.md");
+    await share(page, "Shared", "Scout");
+    await page.evaluate(async () => {
+      const app = (window as any).app;
+      await app.workspace.getLeaf("split").openFile(app.vault.getAbstractFileByPath("Private/Pic.md"));
+    });
+    await preview(page);
+    const rv = ".workspace-leaf.mod-active .markdown-preview-view";
+    await expect.poll(() => hp.requests.filter((r) => r.url.split("?")[0] === "/private.png").length, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+    const st = await page.evaluate((sc) => ({
+      src: document.querySelectorAll(`${sc} img[src$="/private.png"]`).length,
+      held: document.querySelectorAll(`${sc} [data-obmp-held]`).length,
+      chips: document.querySelectorAll(`${sc} .obmp-shield-chip`).length,
+    }), rv);
+    expect(st).toEqual({ src: 1, held: 0, chips: 0 });
+  } finally {
+    await relay.close();
+    await hp.close();
+  }
+});
+
 for (const arm of [{ shield: true, title: "shield on" }, { shield: false, title: "shield off (U4)" }]) {
   test(`@obsidian C43: a live canvas edit pills bidi controls in the new card, ${arm.title}`, async ({ obsidian }) => {
     const relay = await startRelay("http://127.0.0.1:1");
@@ -150,7 +182,7 @@ for (const arm of [{ shield: true, title: "shield on" }, { shield: false, title:
   });
 }
 
-test("@obsidian C39: the share modal spells bidi controls in the agent row and the people row", async ({ obsidian }) => {
+test("@obsidian C39: the share modal spells bidi controls in the people row", async ({ obsidian }) => {
   const relay = await startRelay("http://127.0.0.1:1");
   const bob = new NodePeer({ name: "Bo\u202Eb", relay: relay.wsUrl });
   try {
@@ -168,7 +200,6 @@ test("@obsidian C39: the share modal spells bidi controls in the agent row and t
     await page.waitForFunction(([r, id]) => (window as any).app.plugins.plugins[id].ctrl.peerViews(r).some((p: { name: string }) => p.name.includes("\u202E")), [room, PL] as const, { timeout: 15_000 });
     await page.evaluate(([r, id]) => (window as any).app.plugins.plugins[id].openShareRoom(r), [room, PL] as const);
     const modal = page.locator(".modal-container .modal");
-    await expect(modal.locator(".obmp-agent-name").filter({ hasText: RLO })).toHaveCount(1, { timeout: 10_000 });
     await expect.poll(() => modal.locator(".obmp-person-name").filter({ hasText: RLO }).count(), { timeout: 10_000 }).toBeGreaterThan(0);
     expect(await modal.evaluate((m) => (m.textContent ?? "").includes("\u202E"))).toBe(false);
   } finally {

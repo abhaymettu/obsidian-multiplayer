@@ -127,9 +127,7 @@
   width: min(400px, calc(100vw - 32px));
 }
 .obmp-share-modal .modal-title { font-size: var(--font-ui-large); font-weight: 600; letter-spacing: -0.01em; }
-.obmp-share-modal .modal-content,
-.obmp-view-people,
-.obmp-view-agent { display: flex; flex-direction: column; gap: 12px; }
+.obmp-share-modal .modal-content { display: flex; flex-direction: column; gap: 12px; }
 .obmp-share-status { margin-top: -8px; }
 
 .obmp-seg {
@@ -258,77 +256,8 @@
 .obmp-badge.obmp-avatar { justify-content: center; min-width: 46px; height: 22px; line-height: 22px; border-radius: 6px; font-size: 11px; gap: 4px; padding: 0 6px; }
 .obmp-badge.obmp-avatar .obmp-shape { width: 10px; height: 10px; }
 
-/* ---------------------------------------------------------------- agents (UNIFIED-SPEC 4.5) */
-/* Calm by design: no pulse, no glow, one accent (Connect agent). Shape + text carry identity; colour is a third cue. */
-.obmp-tabs { margin-bottom: 2px; }
-.obmp-quiet,
-.obmp-add-agent,
-.obmp-add-agentsmd,
-.obmp-protected,
-.obmp-pause-all,
-.obmp-role-btn,
-.obmp-pause,
-.obmp-rollback {
-  height: 28px;
-  padding: 0 8px;
-  border: 0;
-  background: transparent !important;
-  box-shadow: none !important;
-  color: var(--text-muted);
-  font-size: var(--font-ui-smaller);
-  cursor: pointer;
-  transition: color 150ms ease, transform 140ms var(--obmp-ease, ease);
-}
-.obmp-add-agent { color: var(--text-normal); }
-.obmp-add-agent:active,
-.obmp-pause-all:active,
-.obmp-role-btn:active,
-.obmp-pause:active,
-.obmp-rollback:active,
-.obmp-add-agentsmd:active,
-.obmp-protected:active { transform: scale(0.97); }
-@media (hover: hover) and (pointer: fine) {
-  .obmp-add-agent:hover,
-  .obmp-add-agentsmd:hover,
-  .obmp-protected:hover,
-  .obmp-pause-all:hover,
-  .obmp-role-btn:hover,
-  .obmp-pause:hover,
-  .obmp-rollback:hover { color: var(--text-normal); }
-}
-.obmp-role-btn::after { content: " ▾"; font-size: 0.8em; color: var(--text-faint); }
-
-.obmp-agent-form { display: flex; flex-direction: column; gap: 12px; }
-.obmp-field { display: flex; flex-direction: column; gap: 4px; }
-.obmp-field-label { font-size: var(--font-ui-smaller); font-weight: 550; color: var(--text-muted); }
-.obmp-input,
-.obmp-select { width: 100%; height: 32px; font-size: var(--font-ui-small); }
-.obmp-seg.obmp-seg-sm { display: flex; padding: 2px; border-radius: 8px; }
-.obmp-seg-sm .obmp-seg-opt {
-  flex: 1 1 0;
-  font-weight: 500;
-  min-width: 0;
-  height: 26px;
-  border-radius: 6px;
-  white-space: nowrap;
-  font-size: var(--font-ui-smaller);
-  transition: color 150ms ease, background-color 150ms ease;
-}
-.obmp-seg-sm .obmp-seg-opt.is-active {
-  font-weight: 600;
-  background: var(--background-primary) !important;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 0 0 0.5px var(--background-modifier-border) !important;
-}
-.obmp-agent-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 4px; }
-.obmp-agent-actions .obmp-connect { grid-column: 1 / -1; height: 36px; font-weight: 600; }
-.obmp-agent-actions button { height: 32px; transition: transform 140ms var(--obmp-ease, ease); }
-.obmp-agent-actions button:active { transform: scale(0.97); }
-.obmp-agent-status { margin-top: -4px; color: var(--text-muted); font-size: var(--font-ui-smaller); text-align: center; }
-
-/* agent row: glyph | name and sub; scoped controls on their own line so names never clip */
-.obmp-agent-row { display: grid; grid-template-columns: 24px minmax(0, 1fr); column-gap: 12px; align-items: start; padding: 8px 0 4px; }
-.obmp-agent-row > .obmp-agent-glyph { margin-top: 4px; }
-.obmp-agent-row[data-scope="viewer"] { padding-bottom: 8px; }
+/* ---------------------------------------------------------------- agent glyphs (UNIFIED-SPEC 4.5) */
+/* Shape + text carry identity; colour is a third cue. */
 .obmp-agent-glyph {
   display: inline-flex;
   align-items: center;
@@ -354,43 +283,9 @@
   line-height: 16px;
   vertical-align: 1px;
 }
-.obmp-via { color: var(--text-faint); font-weight: 400; }
-.obmp-agent-ctl { grid-column: 2; display: flex; flex-wrap: wrap; gap: 0 4px; margin: -4px 0 0 -8px; }
-.obmp-agent-ctl button { height: 28px; }
-.obmp-pause-all { align-self: flex-start; margin: 4px 0 0 -8px; }
-.obmp-pop-title { padding: 0 0 4px; font-size: var(--font-ui-smaller); font-weight: 600; color: var(--text-muted); }
 
-.obmp-agent-pill { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-.obmp-pill-glyphs { display: inline-flex; gap: 2px; }
-.obmp-pill-glyphs .obmp-agent-glyph { width: 14px; height: 14px; border-radius: 4px; border-width: 1px; }
-.obmp-pill-glyphs .obmp-agent-glyph .obmp-shape { width: 8px; height: 8px; }
-.obmp-agent-pill[data-state="paused"] .obmp-pill-text { color: var(--text-muted); }
-.obmp-agent-popover {
-  position: fixed;
-  z-index: var(--layer-popover, 30);
-  max-height: min(420px, 70vh);
-  overflow: auto;
-  padding: 10px 12px 8px;
-  border-radius: 10px;
-  border: 1px solid var(--background-modifier-border);
-  background: var(--background-primary);
-  box-shadow: var(--shadow-s, 0 4px 16px rgba(0, 0, 0, 0.12));
-  transform-origin: bottom right;
-  animation: obmp-pop-in 160ms var(--obmp-ease, ease) both;
-}
-.obmp-agent-popover .obmp-people { margin-top: 0; border-top: 0; padding-top: 0; }
-@keyframes obmp-pop-in { from { opacity: 0; transform: scale(0.97); } }
 
-.obmp-rollback-files { display: flex; flex-direction: column; gap: 2px; max-height: 180px; overflow: auto; margin: 8px 0; font-family: var(--font-monospace); font-size: var(--font-ui-smaller); }
-.obmp-rollback-out { display: flex; flex-direction: column; gap: 4px; color: var(--text-muted); font-size: var(--font-ui-smaller); }
-.obmp-rollback-counts { display: flex; gap: 12px; }
-.obmp-rollback-list summary { cursor: default; color: var(--text-normal); padding: 2px 0; }
-.obmp-rollback-list .obmp-rollback-file { padding-left: 12px; overflow-wrap: anywhere; }
-.obmp-rollback-revoke { display: flex; align-items: center; gap: 8px; margin: 8px 0 0; font-size: var(--font-ui-small); }
-.obmp-input-num { width: 96px; }
 .obmp-confirm-row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
-.obmp-toast { display: flex; flex-direction: column; gap: 8px; }
-.obmp-toast-row { display: flex; gap: 8px; }
 
 .obmp-share-foot { flex-wrap: wrap; align-items: center; gap: 0 4px; margin: 0 -8px; }
 .obmp-shield-toggle {
@@ -404,9 +299,6 @@
   cursor: pointer;
 }
 .obmp-shield-toggle input { margin: 0; }
-/* owner agent settings: own full-width row above Rotate keys / shield; same quiet weight as the footer */
-.obmp-agent-settings { display: flex; align-items: center; flex-basis: 100%; order: -1; min-height: 28px; border-bottom: 1px solid var(--background-modifier-border); margin-bottom: 2px; }
-
 /* AINV-08 shield chip: octagon icon + text + Load; text contrast uses theme text colours (>= 4.5:1). */
 .obmp-shield-chip {
   display: inline-flex;
@@ -461,16 +353,6 @@
 .obmp-review-sub { color: var(--text-muted); }
 .obmp-review-compact .obmp-review-actions { margin-left: 12px; }
 .obmp-review-actions button { height: 28px; }
-
-@media (prefers-reduced-motion: reduce) {
-  .obmp-agent-popover { animation: none; }
-  .obmp-add-agent,
-  .obmp-pause-all,
-  .obmp-role-btn,
-  .obmp-pause,
-  .obmp-rollback,
-  .obmp-agent-actions button { transition: none; }
-}
 
 /* calm: the proposals gutter takes no space until an agent suggests something */
 .cm-editor:not(.obmp-has-proposals) .cm-gutter.obmp-proposal-gutter { display: none !important; }

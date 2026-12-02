@@ -5,6 +5,7 @@
 // rebuilds an unbound hot doc from the snapshot it just exported every RENEW_EXPORTS exports; a doc it cannot rebuild
 // (bound editor, UndoManager, index or policy doc) persists through a shadow copy that is rebuilt instead.
 // The wasm probe must load before Loro does: imported first.
+import "./wasm-test-probe.js";
 import { wasmMemoryBytes } from "../src/worker/wasm-probe.js";
 import { describe, expect, it } from "vitest";
 import { LoroDoc } from "loro-crdt";

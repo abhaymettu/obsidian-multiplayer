@@ -47,6 +47,7 @@ async fn sponsor_bucket_and_socket_cap() {
     let room = r.create_room().await;
     let carol = room.member(3);
     let mut js = vec![];
+    let t0 = std::time::Instant::now();
     for i in 0..17 {
         let ag = room.sponsored(&carol, 3, hour(&r));
         let c = room.connect(&ag).await;
@@ -60,7 +61,10 @@ async fn sponsor_bucket_and_socket_cap() {
     for j in js {
         acked += j.await.unwrap().1.acked;
     }
-    assert!(acked <= 630, "16 agents of one sponsor sequenced {acked} ops in 3 s, want <= 240 + 3 x 120");
+    // Same invariant as cap_bucket_spans_sockets: admissions are bounded by burst + rate x elapsed.
+    // A wall-clock constant is not the spec: the 16 serialized joins each pay a durable commit, so the
+    // admission span runs past the 3 s pump window by the connect stagger on a slow disk.
+    assert!((acked as f64) <= 240.0 + 120.0 * t0.elapsed().as_secs_f64(), "16 agents of one sponsor sequenced {acked} ops, want <= 240 + 120 x elapsed");
 }
 
 /// Four sponsors' 32 agents try 1,280 op/s; the room lets agents take 270/s of its 300/s, so a person

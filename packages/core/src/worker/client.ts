@@ -50,6 +50,7 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
     policy: new Set<(x: EngineEvent) => void>(), op: new Set<(x: EngineEvent) => void>() };
   const emit = (e: EngineEvent) => { for (const cb of listeners[e.type]) { try { cb(e); } catch { /* listener errors stay out */ } } };
   const watchdogMs = o.watchdogMs ?? DECODE_WATCHDOG_MS;
+  let syncScope = o.syncScope ?? null;   // P0-5: latest Sync scope, handed to every Worker generation
   const recycleBytes = o.recycleBytes ?? (o.platform === "mobile" ? RECYCLE_BYTES.mobile : RECYCLE_BYTES.desktop);
   const snaps = new Map<string, ShareSnap>();
   const proxies = new Map<string, ShareProxy>();
@@ -113,6 +114,7 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
         "disk.list": (p: string) => o.disk!.list(p), "disk.read": (p: string) => o.disk!.read(p),
         "disk.process": (p: string, h: Uint8Array | null, n: Uint8Array) => o.disk!.process(p, h, n),
         "disk.rename": (a: string, b: string) => o.disk!.rename(a, b), "disk.trash": (p: string) => o.disk!.trash(p),
+        "disk.exists": (p: string) => o.disk!.exists!(p),
         "disk.watch": (id: number) => { g.unwatch.set(id, o.disk!.watch((ev) => g.rpc.emit("disk.ev", id, ev))); },
         "disk.unwatch": (id: number) => { g.unwatch.get(id)?.(); g.unwatch.delete(id); },
         ev: (e: EngineEvent) => emit(e),
@@ -148,8 +150,8 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
         "b.can": (bid: number, can: [boolean, boolean]) => { const b = binds.get(bid); if (b) b.can = can; },
       }, { stamp: () => o.clock.now() });
       const init: WorkerInit = {
-        platform: o.platform, relayUrl: o.relayUrl, deviceName: o.deviceName, agent: o.agent, initials: o.initials, recycleBytes, hydrationCap: o.hydrationCap, noBatch,
-        disk: o.disk ? { caseInsensitive: o.disk.caseInsensitive, illegal: o.disk.illegalChars.source, illegalFlags: o.disk.illegalChars.flags } : null,
+        platform: o.platform, relayUrl: o.relayUrl, deviceName: o.deviceName, agent: o.agent, initials: o.initials, recycleBytes, hydrationCap: o.hydrationCap, noBatch, syncScope,
+        disk: o.disk ? { caseInsensitive: o.disk.caseInsensitive, normInsensitive: o.disk.normInsensitive, illegal: o.disk.illegalChars.source, illegalFlags: o.disk.illegalChars.flags, exists: typeof o.disk.exists === "function" } : null,
       };
       const restored = await g.rpc.call<ShareSnap[]>("init", init);
       for (const s of restored) { snaps.set(s.roomIdB64u, s); if (!proxies.has(s.roomIdB64u)) proxies.set(s.roomIdB64u, new ShareProxy(s.roomIdB64u)); }
@@ -213,6 +215,10 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
     authorship(path: string, from?: number, to?: number) { return this.call<AuthorRun[]>("authorship", path, from, to); }
     quarantined() { return this.call<QuarantineInfo[]>("quarantined"); }
     diverged() { return this.call<Array<{ docIdB64u: string; path?: string }>>("diverged"); }
+    setDual(on: boolean) { return this.call<void>("setDual", on); }
+    heldDeletes() { return this.call<string[]>("heldDeletes"); }
+    shareDeletes() { return this.call<number>("shareDeletes"); }
+    undoDeletes() { return this.call<number>("undoDeletes"); }
     rollbackCap(capId: Uint8Array, q: { fromSeq: number; toSeq?: number; revokeFirst?: boolean }) { return this.call<RollbackResult>("rollbackCap", capId, q); }
     claim(c: { agent: string; session: string; principal: string; path: string; resultHash: Uint8Array }) { void this.call("claim", c).catch(() => undefined); }
     fileState(path: string): FileSyncState {
@@ -220,6 +226,7 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
       return (s.states[path] ?? s.states[`${s.rootPath}/${path}`] ?? (s.kind === "note" && path === s.rootPath ? s.states[s.rootPath] : undefined) ?? "BEHIND") as FileSyncState;
     }
     safetyFingerprint() { return this.s?.fingerprint ?? ""; }
+    safetySeq() { return this.s?.fingerprintSeq ?? ""; }
     files() { return [...(this.s?.files ?? [])]; }
     async bind(path: string, editor: EditorPort): Promise<BoundDoc> {
       const r = await rpcNow();
@@ -251,7 +258,8 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
       snaps.set(s.roomIdB64u, s); const p = proxies.get(s.roomIdB64u) ?? new ShareProxy(s.roomIdB64u); proxies.set(s.roomIdB64u, p); return p;
     },
     shares() { return [...proxies.values()]; },
-    async suspend() { if (gen) await gen.rpc.call("suspend").catch(() => undefined); },
+    async suspend(o?: { drainMs?: number }) { if (gen) await gen.rpc.call("suspend", o).catch(() => undefined); },
+    async setSyncScope(s) { syncScope = s; if (gen) await gen.rpc.call("setSyncScope", s).catch(() => undefined); },
     async resume() {
       if (!gen) {
         // start only when there is a share to run (4.3 item 1: nothing instantiates at plugin load)

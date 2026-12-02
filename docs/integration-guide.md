@@ -421,7 +421,7 @@ $ echo x | obmp-agent write --vault . AGENTS.md
 obmp-agent: PROTECTED_PATH: AGENTS.md is protected (**/AGENTS.md); agents never write it
 ```
 
-CSV cells an agent writes that start with `=`, `+`, `-`, `@`, a tab or a carriage return (and are not numbers) get a leading `'` when written through `obmp-agent`'s write tools, unless the share policy sets `allow_csv_formulas`. Files an agent changes in a mounted folder stay byte-exact; the plugin names the agent and offers **Review** when such an edit adds formula cells.
+CSV cells an agent writes that start with `=`, `+`, `-`, `@`, a tab or a carriage return (and are not numbers) get a leading `'` when written through `obmp-agent`'s write tools, unless the share policy sets `allow_csv_formulas`. Files an agent changes in a mounted folder stay byte-exact. The plugin shows no formula-cell prompt in 0.2.
 
 ## Paths and symlinks by platform
 

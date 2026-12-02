@@ -7,7 +7,7 @@ export function reconcileRoots<R extends RootRec>(recs: R[], rootOf: (room: stri
   let changed = false;
   const out = recs.map((r) => {
     const root = rootOf(r.room_id_b64u);
-    if (!root || root === r.root_path || /\.md$/i.test(r.root_path) || !/\.md$/i.test(root)) return r;
+    if (!root || root === r.root_path || /\.(md|canvas|base)$/i.test(r.root_path) || !/\.(md|canvas|base)$/i.test(root)) return r;
     const rest = root.startsWith(r.root_path + "/") ? root.slice(r.root_path.length + 1) : "";
     if (!rest || rest.includes("/")) return r;
     changed = true;

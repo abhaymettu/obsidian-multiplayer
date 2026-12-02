@@ -1,5 +1,4 @@
-// esbuild.config.mjs resolves this to the bundled engine Worker as one string.
-declare module "obmp:engine-worker" {
-  const source: string;
-  export default source;
+declare module "obmp:engine-payload" {
+  const payload: { worker: { z: string; n: number }; wasm: { z: string; n: number } };
+  export default payload;
 }

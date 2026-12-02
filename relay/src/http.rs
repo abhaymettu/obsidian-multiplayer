@@ -47,6 +47,8 @@ pub fn router(sh: Arc<Shared>) -> Router {
         .route("/v1/ws", get(ws_upgrade))
         .route("/v1/rooms", post(create_room))
         .route("/v1/rooms/{room}/checkpoints/{id}", put(put_ckpt).get(get_ckpt))
+        .route("/v1/rooms/{room}/box/{lookup}", put(put_box))
+        .route("/v1/box/{lookup}", get(get_box))
         .route("/v1/rooms/{room}/blobs/presign-put", post(presign_put))
         .route("/v1/rooms/{room}/blobs/presign-get", post(presign_get))
         .route("/v1/blob/{room}/{blob}", put(put_blob).get(get_blob))
@@ -314,6 +316,52 @@ async fn get_ckpt(State(sh): State<Arc<Shared>>, Path((room, id)): Path<(String,
     }
     let Some(id) = b64d(&id).filter(|v| v.len() == 16) else { return status(StatusCode::BAD_REQUEST) };
     file_response(&sh.ckpt_path(&a.room, &id)).await
+}
+
+/// B5 single-use edit-link box upload: the link creator (role >= 3) stores one sealed box under a lookup
+/// key derived one-way from the admission secret. The relay sees only ciphertext; first write wins.
+async fn put_box(State(sh): State<Arc<Shared>>, Path((room, lookup)): Path<(String, String)>, method: Method, uri: Uri, headers: HeaderMap, body: Body) -> R {
+    let a = match authn(&sh, &method, &uri, &headers, &room, 3).await {
+        Ok(a) => a,
+        Err(s) => return status(s),
+    };
+    let b = match small_body(body, 4096, &a.content_sha).await {
+        Ok(b) => b,
+        Err(s) => return status(s),
+    };
+    if b.len() != 108 {
+        return status(StatusCode::BAD_REQUEST);
+    }
+    let Some(lk) = b64d(&lookup).filter(|v| v.len() == 16) else { return status(StatusCode::BAD_REQUEST) };
+    let now = sh.clock.now_ms();
+    let put = {
+        let db = sh.db.lock().unwrap();
+        store::box_put(&db, &lk, &a.room, &b, now)
+    };
+    match put {
+        Ok(true) => status(StatusCode::CREATED),
+        Ok(false) => status(StatusCode::CONFLICT),
+        Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// B5 single-use claim: the lookup key in the path is the whole capability (128 bits, one-way from the
+/// admission secret). The box is burned in the same transaction that reads it; a second claim gets 404.
+async fn get_box(State(sh): State<Arc<Shared>>, Path(lookup): Path<String>) -> R {
+    let Some(lk) = b64d(&lookup).filter(|v| v.len() == 16) else { return status(StatusCode::BAD_REQUEST) };
+    let body = {
+        let mut db = sh.db.lock().unwrap();
+        store::box_claim(&mut db, &lk)
+    };
+    match body {
+        Ok(Some(b)) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+            b,
+        ).into_response(),
+        Ok(None) => json(StatusCode::NOT_FOUND, "{\"error\":\"LINK_SPENT\"}".into()),
+        Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR),
+    }
 }
 
 async fn small_body(body: Body, max: usize, want_sha: &[u8; 32]) -> Result<Vec<u8>, StatusCode> {

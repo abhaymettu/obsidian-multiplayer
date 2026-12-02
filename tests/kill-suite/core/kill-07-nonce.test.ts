@@ -42,15 +42,14 @@ describe("KILL-07 nonce uniqueness under zero RNG", () => {
     const clock = new FakeClock(); const relay = new MemRelay({ now: () => clock.now() });
     const alice = makePeer(relay, clock, 1);
     const sa = await alice.engine.createShare("notes/n.md", "note"); await clock.advance(100);
-    const link = await sa.makeLink(3);
     const r1 = breakable(2), r2 = breakable(3);
     const l1 = makePeer(relay, clock, 2, { random: r1, name: "Laptop" });
-    const s1 = await l1.engine.mountShare(link, "notes/n.md"); await clock.advance(300);
+    const s1 = await l1.engine.mountShare(await sa.makeLink(3), "notes/n.md"); await clock.advance(300);
     const e1 = new MemEditor(new Uint8Array(16)); const b1 = await s1.bind("notes/n.md", e1);
     await typeN(b1, e1, 10, "a"); await clock.advance(300);
     // data.json copied: share records only; keys are device-isolated, so Laptop-2 joins as its own device
     const l2 = makePeer(relay, clock, 3, { random: r2, name: "Laptop" });
-    const s2 = await l2.engine.mountShare(link, "notes/n.md"); await clock.advance(300);
+    const s2 = await l2.engine.mountShare(await sa.makeLink(3), "notes/n.md"); await clock.advance(300);
     const e2 = new MemEditor(new Uint8Array(16), e1.doc); const b2 = await s2.bind("notes/n.md", e2); e2.doc = (await s2.read("notes/n.md")).text;
     r1.broken = true; r2.broken = true;   // from here every RandomPort draw is zeros
     const c = census(relay);
@@ -70,7 +69,11 @@ describe("KILL-07 nonce uniqueness under zero RNG", () => {
     expect((await sa.read("notes/n.md")).text.length).toBe(10 + 10_100);
     // FM-09 core half: nothing secret outside KeyPort/StorePort (the plugin's data.json gets only share records)
     expect([...l1.store.keys("nonce")].length).toBe(1);
-  }, 300_000);
+    // timeout 900s (PKT-2; was 300s, pre-B5 runs took 115s). Cause found in the v0.2 merge (RECEIPTS.md, kill-07
+    // cause): the B5 admission claim draws from the seeded RNG, so the two laptops get other Loro peer ids. The
+    // dumped updates replay 5x slower with the same bytes and text (2.4 s vs 0.48 s): Loro 1.19.1 orders concurrent
+    // inserts at one spot by peer id, and one order costs a third replica far more per import. Not a harness artifact.
+  }, 900_000);
 
   it("cloned device image, zero RNG: 0 nonces reused across different ciphertexts", async () => {
     const clock = new FakeClock(); const relay = new MemRelay({ now: () => clock.now() });

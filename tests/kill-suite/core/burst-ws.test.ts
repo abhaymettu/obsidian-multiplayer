@@ -33,9 +33,9 @@ describe("bug 8 over WebSocket: five writers at 100 ops/s, Worker receiver", () 
     const sa = await alice.createShare("n/k12.md", "note");
     for (let i = 0; i < 100 && sa.state !== "live"; i++) await sleep(50);
     const ea = new MemEditor(new Uint8Array(16)); await sa.bind("n/k12.md", ea);
-    const link = await sa.makeLink(3);
+    const links = await Promise.all(Array.from({ length: N_WRITERS }, () => sa.makeLink(3)));
     const root = fileURLToPath(new URL("..", import.meta.url));
-    const kids = Array.from({ length: N_WRITERS }, (_, i) => spawn(process.execPath, ["--import", "./harness/ts-hooks.mjs", "harness/burst-writer.ts", url, link, String(i), String(OPS), String(SECONDS)], { cwd: root, stdio: ["pipe", "pipe", "inherit"] }));
+    const kids = Array.from({ length: N_WRITERS }, (_, i) => spawn(process.execPath, ["--import", "./harness/ts-hooks.mjs", "harness/burst-writer.ts", url, links[i]!, String(i), String(OPS), String(SECONDS)], { cwd: root, stdio: ["pipe", "pipe", "inherit"] }));
     const lines = kids.map(() => [] as Array<{ id: number; ready?: boolean; n?: number; len?: number; state?: string }>);
     const waits: Array<() => void> = [];
     kids.forEach((k, i) => { let buf = ""; k.stdout!.on("data", (d: Buffer) => { buf += d.toString(); let j; while ((j = buf.indexOf("\n")) >= 0) { lines[i]!.push(JSON.parse(buf.slice(0, j))); buf = buf.slice(j + 1); for (const f of waits.splice(0)) f(); } }); });

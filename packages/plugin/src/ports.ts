@@ -1,6 +1,7 @@
 // Obsidian ports for the engine (SPEC 8): Vault API only, SecretStorage, IndexedDB, Blob-URL Worker
 // (inside core), requestUrl/WebSocket transport.
 import { type App, Notice, Platform, TFile, TFolder, normalizePath, requestUrl } from "obsidian";
+import { guessVolume, type Volume } from "./volume-probe";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { ignoredByDefault } from "@obsidian-mp/core/rules";
 import type { DiskPort, HttpReq, HttpRes, KeyPort, StorePort, TransportPort } from "./api";
@@ -45,6 +46,7 @@ export function vaultDiskPort(
   hook?: BacklinkHook,
   editorOwns: (path: string) => boolean = () => false,
   roots: () => string[] = () => [],
+  volume: Volume = guessVolume(Platform),
 ): DiskPort {
   const vault = app.vault;
   // Defence in depth (core validates tree names too): every path core hands over must stay a share root or strictly
@@ -62,7 +64,8 @@ export function vaultDiskPort(
     await vault.createFolder(dir).catch(() => undefined);
   };
   return {
-    caseInsensitive: Platform.isMacOS || Platform.isWin || Platform.isIosApp,
+    caseInsensitive: volume.caseInsensitive,   // P0-8: from the boot probe (volume-probe.ts), Android included
+    normInsensitive: volume.normInsensitive,
     illegalChars: Platform.isWin ? /[<>:"/\\|?*\x00]/ : /[\x00/]/,
     async list(prefix) {
       const p = inShare(prefix);
@@ -70,6 +73,10 @@ export function vaultDiskPort(
         .getFiles()
         .filter((f) => (f.path === p || f.path.startsWith(p + "/")) && !ignoredByDefault(f.path))   // C35: every agent holds the room key
         .map((f) => ({ path: f.path, size: f.stat.size, mtimeNs: BigInt(Math.round(f.stat.mtime)) * 1_000_000n }));
+    },
+    async exists(path) {
+      const p = inShare(path);
+      return !!vault.getAbstractFileByPath(p) || (await vault.adapter.exists(p).catch(() => false));
     },
     async read(path) {
       const f = vault.getAbstractFileByPath(inShare(path));

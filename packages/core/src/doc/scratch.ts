@@ -56,6 +56,9 @@ export class ScratchBag {
 /** Register `d` as a scratch doc of the running scope: it, and every handle taken from it inside the scope, is freed
  *  when the scope ends. Outside a scope it is returned unchanged (the caller frees it). */
 export function scratchDoc<D extends LoroDoc>(d: D): D { adoptValue(d); return d; }
+/** Mark `d` (a long-lived doc, e.g. a judge shadow) so handles taken from it inside a scope are freed when the scope
+ *  ends, while `d` itself is not adopted: it outlives every scope and its owner frees it. */
+export function scratchParent(d: LoroDoc): void { owned.add(d); }
 /** Run `fn` with a scratch scope: docs passed to `scratchDoc` (and forks of them) are freed with all their handles at
  *  the end, whether `fn` returns or throws. Nothing taken from a scratch doc may outlive the scope. Scopes nest. */
 export function scratchScope<T>(fn: () => T): T {

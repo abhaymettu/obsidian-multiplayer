@@ -8,7 +8,7 @@ import { diffAlgo1 } from "../disk/algo1.js";
 type J = null | boolean | number | string | J[] | { [k: string]: J };
 type Obj = { [k: string]: J };
 /** Test-only null arms for the doc layer (UNIFIED-SPEC 6.2 `akill-mutants`): never set outside the kill suite. */
-export const docMutant: { dense2dLcs?: boolean; noDepthCap?: boolean } = {};
+export const docMutant: { dense2dLcs?: boolean; noDepthCap?: boolean; noCst?: boolean } = {};   // noCst: bases projected by YAML.stringify (pre-P0-8)
 export const isStructured = (path: string) => /\.(canvas|base)$/i.test(path);
 const isCanvas = (path: string) => /\.canvas$/i.test(path);
 const SEEN = "\u0000seen";
@@ -192,10 +192,52 @@ function baseObject(doc: LoroDoc): Obj | null {
   for (const k of b.top.keys().filter((x) => x.startsWith(F) && x !== F + "filters").sort()) o[k.slice(F.length)] = b.top.get(k) as J;
   return ordered(o, BASE_ORDER);
 }
+/** P0-8 trap 6: the last disk text of the base (any peer's), kept as the template the model is written back into, so
+ * comments, key order, quoting and block style survive an edit (a plain YAML.stringify dropped every comment and
+ * sorted the keys). One last-writer-wins value: the values still merge per field, only the layout is one side's. */
+const SRC = "\u0000src";
+/** Patch YAML node `n` toward value `want` in place, keeping every node (and its comments) whose value survives. */
+function patchYaml(d: YAML.Document, n: unknown, want: J): unknown {
+  if (isObj(want) && YAML.isMap(n)) {
+    const seen = new Set<string>();
+    for (let i = n.items.length - 1; i >= 0; i--) {
+      const p = n.items[i]!; const k = String(YAML.isScalar(p.key) ? p.key.value : p.key);
+      if (!(k in want) || seen.has(k)) n.items.splice(i, 1);
+      else { seen.add(k); p.value = patchYaml(d, p.value, want[k]!); }
+    }
+    for (const [k, v] of Object.entries(want)) if (!seen.has(k)) n.items.push(d.createPair(k, v));
+    return n;
+  }
+  if (Array.isArray(want) && YAML.isSeq(n)) {
+    if (n.items.length > want.length) n.items.splice(want.length);
+    want.forEach((v, i) => { if (i < n.items.length) n.items[i] = patchYaml(d, n.items[i], v); else n.items.push(d.createNode(v)); });
+    return n;
+  }
+  if (YAML.isScalar(n) && (want === null || typeof want !== "object") && typeof n.value === typeof want) {
+    if (!same(n.value, want)) n.value = want;
+    return n;
+  }
+  const fresh = d.createNode(want);
+  if (YAML.isNode(n)) { fresh.commentBefore = n.commentBefore; fresh.comment = n.comment; }
+  return fresh;
+}
 function projectBase(doc: LoroDoc): string {
   const o = baseObject(doc);
   if (o === null) return "";
-  return Object.keys(o).length ? YAML.stringify(o, { lineWidth: 0 }) : "";
+  if (!Object.keys(o).length) return "";
+  const src = baseModel(doc).top.get(SRC);
+  if (typeof src === "string" && !docMutant.noCst) {
+    try {
+      const d = YAML.parseDocument(src, { uniqueKeys: true, strict: true, prettyErrors: false });
+      if (!d.errors.length && YAML.isMap(d.contents)) {
+        d.contents = patchYaml(d, d.contents, o) as typeof d.contents;
+        const out = d.toString({ lineWidth: 0 });
+        const back = parseBase(out);
+        if (back !== null && same(back, o)) return out;
+      }
+    } catch { /* fall through to the plain form */ }
+  }
+  return YAML.stringify(o, { lineWidth: 0 });
 }
 function parseBase(text: string): Obj | null {
   if (textTooDeep(text)) return null;
@@ -213,6 +255,7 @@ function ingestBase(doc: LoroDoc, text: string): boolean {
   if (data === null) return false;
   if (text.trim() === "" && b.top.get(SEEN)) return false;      // a truncated file never clears a base
   if (!b.top.get(SEEN)) b.top.set(SEEN, true);
+  if (text.trim() !== "" && b.top.get(SRC) !== text) b.top.set(SRC, text);
   for (const k of ["formulas", "properties", "summaries", "views"]) { const h = "\u0000has:" + k; if ((k in data) !== (b.top.get(h) === true)) b.top.set(h, k in data); }
   const asObj = (v: J | undefined): Obj => (isObj(v) ? v : {});
   syncFields(b.formulas, asObj(data.formulas), new Set());

@@ -2,8 +2,8 @@
 // 60 wikilinks. Carol is offline 36 h while Alice moves 15 notes Drafts -> Published and renames SpecA and SpecB
 // 1 s apart. Bob applies every move as DiskPort.rename (0 deletes, <= 250 ms). Carol boots cold with the 15 old
 // Drafts files on disk: her scan waits for the remote frontier, the files are relocated, 0 resurrect anywhere.
-// Then a git checkout deletes 35 of 40 files on Alice's disk in 120 ms: ERR_MASS_DELETE (ADR-06: > max(5, 10%)),
-// 0 tree deletes reach the relay, Bob and Carol keep all 40. (0 modals is BUILD-3's e2e half.)
+// Then a git checkout deletes 35 of 40 files on Alice's disk in 120 ms: the deletes are held (ADR-06: > max(5, 10%);
+// P0-4: MASS_DELETE_HELD, no detach), 0 tree deletes reach the relay, Bob and Carol keep all 40. (0 modals is BUILD-3's e2e half.)
 import { describe, expect, it } from "vitest";
 import { makeWorld, diskOf, realAlerts } from "../harness/index.js";
 
@@ -81,8 +81,8 @@ describe("KILL-08 git wipe, offline zombie resurrection, remote rename (core)", 
     expect(gone.length).toBe(35);
     for (let i = 0; i < gone.length; i++) { alice.vfs.externalDelete(gone[i]!); if (i % 3 === 0) await w.clock.advance(10); }
     await w.clock.advance(10_000);
-    expect(alice.peer.alerts()).toContain("ERR_MASS_DELETE");
-    expect(diskOf(alice.share).detached).toBe("ERR_MASS_DELETE");
+    expect(alice.peer.alerts()).toContain("MASS_DELETE_HELD");
+    expect(diskOf(alice.share).detached).toBeNull();
     expect(diskOf(alice.share).stats.treeDeletes ?? 0).toBe(0);
     expect(room.log.length).toBe(logLen);                     // 0 TreeDelete ops reached the relay
     for (const d of [bob, carol]) {
@@ -100,7 +100,7 @@ describe("KILL-08 git wipe, offline zombie resurrection, remote rename (core)", 
     const gone = alice.vfs.paths().filter((p) => p.endsWith(".md") && !p.includes(".obmp-canary")).slice(0, 35);
     for (let i = 0; i < gone.length; i++) { alice.vfs.externalDelete(gone[i]!); if (i % 3 === 0) await w.clock.advance(10); }
     await w.clock.advance(10_000);
-    expect(alice.peer.alerts()).not.toContain("ERR_MASS_DELETE");
+    expect(alice.peer.alerts()).not.toContain("MASS_DELETE_HELD");
     expect(bob.share.files().length).toBe(5);
   });
 });

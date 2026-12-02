@@ -6,6 +6,7 @@ import type {
   BoundDoc, ClockPort, DiskPort, EditorPort, Engine, EngineEvent, KeyPort, PolicyView, ProposalInfo, RandomPort, ShareHandle, Socket, StorePort, TextDelta, TransportPort,
 } from "../ports.js";
 import { createEngine, type EngineInternals } from "../engine.js";
+import type { SyncScope } from "../sync-scope.js";
 import { diffAlgo1 } from "../disk/algo1.js";
 import { wasmMemoryBytes } from "./wasm-probe.js";
 import { Rpc, type Endpoint } from "./rpc.js";
@@ -13,7 +14,9 @@ import { Rpc, type Endpoint } from "./rpc.js";
 export interface WorkerLocal { transport?: TransportPort; store?: StorePort; keys?: KeyPort; random?: RandomPort; clock?: ClockPort; /** test probes run inside the Worker (PB K-case) */ internals?: Pick<EngineInternals, "onScratch"> }
 export interface WorkerInit {
   platform: "desktop" | "mobile" | "web" | "node"; relayUrl: string; deviceName: string; agent?: string; initials?: string;
-  disk: null | { caseInsensitive: boolean; illegal: string; illegalFlags: string };
+  disk: null | { caseInsensitive: boolean; normInsensitive?: boolean; illegal: string; illegalFlags: string; exists?: boolean };
+  /** P0-5: Obsidian Sync's scope at Worker start (a recycle carries the latest) */
+  syncScope?: SyncScope | null;
   /** recycle threshold in bytes of Loro WASM memory (4.3 item 4) */
   recycleBytes: number;
   /** test override of the hydration cap */
@@ -22,7 +25,7 @@ export interface WorkerInit {
   noBatch?: boolean;
 }
 export interface ShareSnap {
-  roomIdB64u: string; role: ShareHandle["role"]; state: ShareHandle["state"]; files: string[]; fingerprint: string; rootPath: string; kind: "note" | "folder";
+  roomIdB64u: string; role: ShareHandle["role"]; state: ShareHandle["state"]; files: string[]; fingerprint: string; fingerprintSeq: string; rootPath: string; kind: "note" | "folder";
   states: Record<string, string>;
   /** agent drive: policy view and open proposals by path (sync reads on the UI side) */
   policy?: PolicyView; proposals?: Record<string, ProposalInfo[]>;
@@ -37,6 +40,51 @@ export function applyTD(s: string, cs: TextDelta[]): string {
   let out = s, shift = 0;
   for (const c of [...cs].sort((a, b) => a.from - b.from)) { out = out.slice(0, c.from + shift) + c.insert + out.slice(c.to + shift); shift += c.insert.length - (c.to - c.from); }
   return out;
+}
+/** The inverse of `cs` applied to `s`: CM6 changes in the post-change offsets that turn applyTD(s, cs) back into s.
+ *  O(|cs| + deleted text): only the replaced slices of `s` are read. */
+export function invertTD(s: string, cs: TextDelta[]): TextDelta[] {
+  const out: TextDelta[] = []; let shift = 0;
+  for (const c of [...cs].sort((a, b) => a.from - b.from)) {
+    const from = c.from + shift;
+    out.push({ from, to: from + c.insert.length, insert: s.slice(c.from, c.to) });
+    shift += c.insert.length - (c.to - c.from);
+  }
+  return out;
+}
+/**
+ * The texts a bound editor's UI thread may still hold, as deltas (P0-2): `textAt(k)` is the model right after remote
+ * batch k. It used to be a Map of full document strings, one per unacknowledged remote batch (a 1 MB note with 50
+ * batches in flight held 50 MB). Now every change to the model (remote batch or local edit) logs its inverse delta,
+ * O(|delta|), and `textAt(k)` rebuilds batch k's text by undoing the log back to it, only when a local edit crosses a
+ * remote batch. Acks trim the log from the front.
+ */
+export class TextLog {
+  private log: Array<{ rv: number | null; inv: TextDelta[] }> = [];
+  private base = 0;          // the log starts right after remote batch `base` (textAt(base) = undo the whole log)
+  /** a remote batch (rv set) or a local edit (rv null) took the model from `pre` by `cs` */
+  push(pre: string, cs: TextDelta[], rv: number | null) { this.log.push({ rv, inv: invertTD(pre, cs) }); }
+  reset(rv: number) { this.log = []; this.base = rv; }
+  /** batches before k are not needed any more */
+  trim(k: number) {
+    if (k <= this.base) return;
+    const i = this.log.findIndex((e) => e.rv !== null && e.rv >= k);
+    if (i < 0) return;                                   // batch k not logged yet: keep everything
+    if (this.log[i]!.rv !== k) return;
+    this.log.splice(0, i + 1); this.base = k;
+  }
+  /** the model right after remote batch k, from the current model; null when batch k was trimmed or never sent */
+  textAt(k: number, model: string): string | null {
+    let stop: number;
+    if (k === this.base) stop = 0;
+    else { const i = this.log.findIndex((e) => e.rv === k); if (i < 0) return null; stop = i + 1; }
+    let t = model;
+    for (let j = this.log.length - 1; j >= stop; j--) t = applyTD(t, this.log[j]!.inv);
+    return t;
+  }
+  /** delta bytes held (tests) */
+  held(): number { let n = 0; for (const e of this.log) for (const c of e.inv) n += c.insert.length + 16; return n; }
+  get size() { return this.log.length; }
 }
 /** Splices from a to b as CM6 changes in a's offsets. */
 export const diffTD = (a: string, b: string): TextDelta[] => diffAlgo1(a, b).map((s) => ({ from: s.pos, to: s.pos + s.del, insert: s.insert }));
@@ -129,7 +177,7 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
     const has = (s as unknown as { hasProposals?: (p: string) => boolean }).hasProposals;
     for (const f of files) { const full = r.kind === "note" ? r.rootPath : `${r.rootPath}/${f}`; try { if (has ? !has.call(s, full) : false) continue; const v = s.proposals(full); if (v.length) proposals[full] = v; } catch { /* no doc */ } }
     let ownCertExpiry: number | undefined; try { ownCertExpiry = s.ownCertExpiry?.(); } catch { ownCertExpiry = undefined; }
-    return { roomIdB64u: s.roomIdB64u, role: s.role, state: s.state, files, fingerprint: s.safetyFingerprint(), rootPath: r.rootPath, kind: r.kind, states, policy, proposals, ownCertExpiry };
+    return { roomIdB64u: s.roomIdB64u, role: s.role, state: s.state, files, fingerprint: s.safetyFingerprint(), fingerprintSeq: s.safetySeq(), rootPath: r.rootPath, kind: r.kind, states, policy, proposals, ownCertExpiry };
   };
   const snaps = () => { for (const s of engine?.shares() ?? []) handles.set(s.roomIdB64u, s); return [...handles.values()].map(snap); };
   const pushSnaps = () => { const v = snaps(); const j = JSON.stringify(v, (_k, x: unknown) => (typeof x === "bigint" ? `${x}n` : x)); if (j !== lastSnap) { lastSnap = j; rpc.emit("snap", v); } };
@@ -146,14 +194,16 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
     model: string;            // the text the engine believes the editor holds
     rv = 0;                   // remote batches sent
     lseen = 0;                // local batches applied
-    textAt = new Map<number, string>();
+    log = new TextLog();      // inverse deltas since the oldest remote batch the UI may still be on (TextLog)
     view = ""; viewBase = -1; // the UI thread's text after its last local edit, valid while it has applied batch viewBase
     silent = false;           // during a rebase rebind: the engine's initial sync only moves the model
     readonly bid: number;
-    constructor(bid: number, text: string) { this.bid = bid; this.model = text; this.textAt.set(0, text); }
+    constructor(bid: number, text: string) { this.bid = bid; this.model = text; }
+    /** move the model by `cs`; a remote batch passes its number */
+    step(cs: TextDelta[], rv: number | null) { const pre = this.model; this.model = applyTD(pre, cs); this.log.push(pre, cs, rv); }
     applyRemote(changes: TextDelta[], scrollAnchor: boolean) {
       if (this.silent) { this.model = applyTD(this.model, changes); return; }
-      this.model = applyTD(this.model, changes); this.rv++; this.textAt.set(this.rv, this.model);
+      this.rv++; this.step(changes, this.rv);
       rpc.emit("b.remote", this.bid, this.rv, changes, scrollAnchor, this.lseen, false);
     }
     text() { return this.model; }
@@ -167,7 +217,8 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
           list: (p) => rpc.call("disk.list", p), read: (p) => rpc.call("disk.read", p), process: (p, h, n) => rpc.call("disk.process", p, h, n),
           rename: (a, b) => rpc.call("disk.rename", a, b), trash: (p) => rpc.call("disk.trash", p),
           watch: (cb) => { const id = ++wseq; watches.set(id, cb); rpc.emit("disk.watch", id); return () => { watches.delete(id); rpc.emit("disk.unwatch", id); }; },
-          caseInsensitive: c.disk.caseInsensitive, illegalChars: new RegExp(c.disk.illegal, c.disk.illegalFlags),
+          caseInsensitive: c.disk.caseInsensitive, normInsensitive: c.disk.normInsensitive, illegalChars: new RegExp(c.disk.illegal, c.disk.illegalFlags),
+          ...(c.disk.exists ? { exists: (p: string) => rpc.call("disk.exists", p) as Promise<boolean> } : {}),
         } : undefined;
         x.onImport = (phase, room, oh, cap) => { rpc.emit(phase === 0 ? "imp" : "impEnd", room, oh, cap); if (phase === 1) checkMemory(); };
         x.onTrap = (room, oh, cap) => rpc.emit("trap", room, oh, cap);
@@ -175,7 +226,7 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
         if (c.noBatch) x.noBatch = true;
         if (local.internals?.onScratch) x.onScratch = local.internals.onScratch;
         if (c.hydrationCap !== undefined) x.hydrationCap = c.hydrationCap === -1 ? Infinity : c.hydrationCap;
-        engine = createEngine({ disk, transport, keys, store, clock, random, platform: c.platform, relayUrl: c.relayUrl, deviceName: c.deviceName, agent: c.agent, initials: c.initials }, x);
+        engine = createEngine({ disk, transport, keys, store, clock, random, platform: c.platform, relayUrl: c.relayUrl, deviceName: c.deviceName, agent: c.agent, initials: c.initials, syncScope: c.syncScope ?? null }, x);
         for (const ev of ["status", "presence", "alert", "policy", "op"] as const) engine.on(ev, (e: EngineEvent) => { if (e.type === "status" || e.type === "policy") pushSnaps(); rpc.emit("ev", e); });
         await x.ready;
         clock.setTimeout(poll, 250);
@@ -188,14 +239,15 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
       async createShare(root: string, kind: "note" | "folder") { const s = await engine!.createShare(root, kind); handles.set(s.roomIdB64u, s); return snap(s); },
       async mountShare(inv: string, root: string) { const s = await engine!.mountShare(inv, root); handles.set(s.roomIdB64u, s); return snap(s); },
       snaps: () => snaps(),
-      suspend: () => engine!.suspend(), resume: () => engine!.resume(), dispose: async () => { await engine?.dispose(); },
+      suspend: (o?: { drainMs?: number }) => engine!.suspend(o), resume: () => engine!.resume(), dispose: async () => { await engine?.dispose(); },
+      setSyncScope: (s: SyncScope | null) => engine!.setSyncScope!(s),
       /** persist every doc before a recycle (4.3 item 4) */
       persist: async () => { for (const s of handles.values()) await (s as unknown as { persistDocs(): Promise<void> }).persistDocs().catch(() => undefined); },
       async call(room: string, m: string, args: unknown[]) {
         const s = handles.get(room); if (!s) throw new Error(`no share ${room}`);
         const allowed = ["makeLink", "invite", "revoke", "rotate", "rejoin", "agentEdit", "read", "claim",
           "makeAgentKey", "revokeMany", "setPolicy", "restore", "awaitAck", "presence", "acceptProposal", "rejectProposal", "rollbackCap",
-          "listVersions", "awaitDurable", "authorship", "quarantined", "diverged"];
+          "listVersions", "awaitDurable", "authorship", "quarantined", "diverged", "heldDeletes", "shareDeletes", "undoDeletes", "setDual"];
         if (!allowed.includes(m)) throw new Error(`not callable: ${m}`);
         const v = await (s as unknown as Record<string, (...a: unknown[]) => unknown>)[m]!(...args);
         pushSnaps();
@@ -220,9 +272,9 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
             const inner = await s.bind(path, ed);
             const doc = ed.model, tr = rebase3(base, text, doc);
             if (tr.length) { inner.local(tr); ed.model = applyTD(doc, tr); }
-            ed.silent = false; ed.textAt.clear(); ed.textAt.set(0, text);
+            ed.silent = false; ed.log.reset(0);
             binds.set(bid, { inner, ed, room });
-            if (ed.model !== text) { ed.rv = 1; ed.textAt.set(1, ed.model); rpc.emit("b.remote", bid, 1, diffTD(text, ed.model), false, 0, true); }
+            if (ed.model !== text) { const cs = diffTD(text, ed.model); ed.rv = 1; ed.log.push(text, cs, 1); rpc.emit("b.remote", bid, 1, cs, false, 0, true); }
           }
           return Array.from(ed.docId);
         } finally {
@@ -234,20 +286,21 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
         const q = pendingBinds.get(bid); if (q) { q.push(() => local(bid, tr, applied, n)); return; }
         const b = binds.get(bid); if (!b) return;
         const ed = b.ed; ed.lseen = n;
-        for (const k of ed.textAt.keys()) if (k < applied) ed.textAt.delete(k);
+        ed.log.trim(applied);
         if (applied === ed.rv) {
           // the UI thread had every batch: its offsets are ours
-          b.inner.local(tr); ed.model = applyTD(ed.model, tr); ed.view = ed.model; ed.viewBase = applied;
+          b.inner.local(tr); ed.step(tr, null); ed.view = ed.model; ed.viewBase = applied;   // one shared string, no copy
         } else {
           // a remote batch crossed this edit: the UI thread dropped it (or has not seen it). Re-base the edit from
           // the UI's text onto ours, then send one corrective batch computed from the UI's exact text.
-          if (ed.viewBase !== applied) { ed.view = ed.textAt.get(applied) ?? ed.model; ed.viewBase = applied; }
+          if (ed.viewBase !== applied) { ed.view = ed.log.textAt(applied, ed.model) ?? ed.model; ed.viewBase = applied; }
           const pre = ed.view, post = applyTD(pre, tr); ed.view = post;
           const toModel = diffTD(pre, ed.model);
           const tr2 = tr.map((c) => { const from = mapPos(c.from, toModel, -1); return { from, to: Math.max(from, mapPos(c.to, toModel, -1)), insert: c.insert }; });
-          b.inner.local(tr2); ed.model = applyTD(ed.model, tr2);
-          ed.rv++; ed.textAt.set(ed.rv, ed.model);
-          rpc.emit("b.remote", bid, ed.rv, diffTD(post, ed.model), false, ed.lseen, true);
+          b.inner.local(tr2); ed.step(tr2, null);
+          const fix = diffTD(post, ed.model);
+          ed.rv++; ed.log.push(ed.model, [], ed.rv);       // batch rv leaves the model as it is: the UI moves to it
+          rpc.emit("b.remote", bid, ed.rv, fix, false, ed.lseen, true);
         }
         if (++commits % RECYCLE_CHECK_COMMITS === 0) checkMemory();
         rpc.emit("b.can", bid, canOf(b));
@@ -255,7 +308,7 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
         const room = (handles.get(b.room) as unknown as { room?: { settled(): Promise<void> } } | undefined)?.room;
         void (async () => { await Promise.resolve(); await Promise.resolve(); await room?.settled(); rpc.emit("b.lack", bid, n); })();
       },
-      "b.ack": (bid: number, k: number) => { const b = binds.get(bid); if (b) for (const key of b.ed.textAt.keys()) if (key < k) b.ed.textAt.delete(key); },
+      "b.ack": (bid: number, k: number) => { binds.get(bid)?.ed.log.trim(k); },
       "b.undo": (bid: number) => { const b = binds.get(bid); if (!b) return false; const r = b.inner.undo(); rpc.emit("b.can", bid, canOf(b)); return r; },
       "b.redo": (bid: number) => { const b = binds.get(bid); if (!b) return false; const r = b.inner.redo(); rpc.emit("b.can", bid, canOf(b)); return r; },
       "b.presence": (bid: number, p: Parameters<BoundDoc["presence"]>[0]) => { binds.get(bid)?.inner.presence(p); },

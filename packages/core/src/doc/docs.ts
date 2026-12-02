@@ -1,5 +1,6 @@
 // Loro document set for one share (SPEC 4.2): file docs plus the index doc (doc id = 16 zero bytes).
-import { LoroDoc, LoroTree, UndoManager, decodeImportBlobMeta, type LoroText } from "loro-crdt";
+import { LoroDoc, LoroTree, UndoManager, decodeImportBlobMeta, type LoroText, type LoroEventBatch } from "loro-crdt";
+import { guardImportBlob, guardImportMeta, guardReusedOpIds, headerSpans, metaSpans } from "./inspect.js";
 import type { DocId, Frontiers, TextDelta } from "../ports.js";
 import { OP_PLAIN_MAX } from "../crypto/obre1.js";
 import { cat, hex, unhex, zeros } from "../util/bytes.js";
@@ -112,6 +113,12 @@ export class DocSet {
   stats = { hydrations: 0, evictions: 0, maxHot: 0 };
   /** called after each eviction (WASM memory check cadence, SPEC 4.3 item 4) */
   onEvict?: () => void;
+  /** called when a hot doc's LoroDoc is freed or replaced (eviction, snapshot rebuild, rebuildAt, free): the judge
+   *  drops that doc's shadow (inspect.ts Shadows) instead of holding it until its LRU cap */
+  onDrop?: (k: string) => void;
+  /** P0-8: every event batch of a hot doc, before `changed` runs (the engine's tree mirror sees an import before any
+   *  view read that the import triggers) */
+  onEvents?: (doc: LoroDoc, ev: LoroEventBatch) => void;
   /** called when a cold doc is loaded: it holds only relay-delivered state (no local edit happens while cold) */
   onHydrate?: (id: DocId, doc: LoroDoc) => void;
   private tick = 0;
@@ -176,7 +183,7 @@ export class DocSet {
     doc.setPeerId(this.peer);
     roots(doc, k);
     if (c) {
-      if (c.snap) doc.import(c.snap);
+      if (c.snap && !guardImportBlob(c.snap)) doc.import(c.snap);
       // the peer-id collision check of importRemote, deferred to here: no commit to this doc happened while it was cold
       for (const raw of c.pend) {
         const { own, oh, u } = unpackPend(raw);
@@ -185,6 +192,9 @@ export class DocSet {
           let end = 0; try { end = (decodeImportBlobMeta(u, false).partialEndVersionVector.toJSON() as Map<string, number>).get(me) ?? 0; } catch { end = 0; }
           if (end > (vvOf(doc).get(me) ?? 0)) { this.repeer(this.hooks.mintPeer(this.peer)); doc.setPeerId(this.peer); }
         }
+        // design-gate U2: `own` (a replay of our acked ops) skips only the peer-id check above, never the guard
+        const bad = guardReusedOpIds(doc, u);
+        if (bad) throw new Error(`remote update rejected: ${bad}`);
         this.guarded(oh, () => doc.import(u), id, u);
       }
       this.cold.delete(k); this.stats.hydrations++;
@@ -212,7 +222,7 @@ export class DocSet {
     e.doc.commit();
     const snap = this.taken(k, e.doc.export({ mode: "snapshot" }));
     const empty = vvOf(e.doc).size === 0;
-    e.undo?.free(); dropShadow(e); e.doc.free(); this.docs.delete(k);
+    e.undo?.free(); dropShadow(e); e.doc.free(); this.docs.delete(k); this.onDrop?.(k);
     const c: Cold = { id: e.id, snap, snapStored: false, pend: [], pendStored: false, pendLoaded: false, empty, used: ++this.tick };
     this.cold.set(k, c);
     this.stats.evictions++;
@@ -261,8 +271,12 @@ export class DocSet {
         if (!pend.length && snap) return snap;
         const d = new LoroDoc();
         try {
-          if (snap) d.import(snap);
-          for (const raw of pend) { const { oh, u } = unpackPend(raw); this.guarded(oh, () => d.import(u), id, u); }
+          if (snap && !guardImportBlob(snap)) d.import(snap);
+          for (const raw of pend) {
+            const { oh, u } = unpackPend(raw);
+            const bad = guardReusedOpIds(d, u); if (bad) throw new Error(`remote update rejected: ${bad}`);
+            this.guarded(oh, () => d.import(u), id, u);
+          }
           return d.export({ mode: "snapshot" });
         } finally { d.free(); }
       });
@@ -322,7 +336,7 @@ export class DocSet {
   /** Catch-up: many remote updates of one hot doc in a single Loro importBatch (500 one-by-one imports cost ~20x
    *  more). The peer-id check runs over the batch (own entries skip it, as in importRemote). Throws like import; the
    *  caller then retries the updates one by one (re-importing what landed is a no-op in Loro). */
-  importRemoteBatch(id: DocId, updates: Array<{ update: Uint8Array; own: boolean; endVV?: Map<string, number> }>) {
+  importRemoteBatch(id: DocId, updates: Array<{ update: Uint8Array; own: boolean; endVV?: Map<string, number>; meta?: ReturnType<typeof decodeImportBlobMeta> }>) {
     const e = this.docs.get(hex(id)); if (!e) throw new Error("importRemoteBatch on a cold doc");
     e.used = ++this.tick;
     // the peer-id collision check of importRemote, over the whole batch
@@ -332,7 +346,21 @@ export class DocSet {
       const m = u.endVV ?? (decodeImportBlobMeta(u.update, false).partialEndVersionVector.toJSON() as Map<string, number>);
       end = Math.max(end, m.get(me) ?? 0);
     }
-    if (end > (vvOf(e.doc).get(me) ?? 0)) this.repeer(this.hooks.mintPeer!(this.peer));
+    const clonedSelf = end > (vvOf(e.doc).get(me) ?? 0);
+    if (clonedSelf) this.repeer(this.hooks.mintPeer!(this.peer));
+    // U1: each entry is checked against the doc before the batch, so two entries that cover the same counters of
+    // one peer could reuse an OpId with each other unseen; such a batch goes back to the one-by-one path, where each
+    // entry is checked against the doc holding the entries before it
+    const seen = new Map<string, Array<[number, number]>>();
+    for (const u of updates) {
+      for (const sp of u.meta ? metaSpans(u.meta) : headerSpans(u.update)) {
+        const k = String(sp.peer), rs = seen.get(k) ?? [];
+        if (rs.some(([f, t]) => sp.from < t && f < sp.to)) throw new Error("catch-up batch entries overlap: import one by one");
+        rs.push([sp.from, sp.to]); seen.set(k, rs);
+      }
+      const bad = guardReusedOpIds(e.doc, u.update, u.meta);   // own entries too (U2)
+      if (bad) throw new Error(`remote update rejected: ${bad}`);
+    }
     e.doc.importBatch(updates.map((u) => u.update));
     e.last = vvOf(e.doc).get(String(this.peer)) ?? 0;
   }
@@ -352,7 +380,7 @@ export class DocSet {
       } else for (const part of splitExport(doc, this.peer, e.last, own)) this.hooks.localUpdate(id, part);
       e.last = own;
     });
-    const b = doc.subscribe((ev) => { if (ev.by !== "local") this.hooks.changed(id, this.localImport ? "localImport" : ev.by); });
+    const b = doc.subscribe((ev) => { this.onEvents?.(doc, ev); if (ev.by !== "local") this.hooks.changed(id, this.localImport ? "localImport" : ev.by); });
     e.unsub = () => { p(); a(); b(); };
   }
   /** A checkpoint snapshot into a hot doc. Loro builds a full-state change event for every import into a doc that has
@@ -366,7 +394,7 @@ export class DocSet {
     const old = e.doc; old.commit();
     const fresh = new LoroDoc(); fresh.setPeerId(this.peer);
     if (vvOf(old).size > 0) fresh.import(old.export({ mode: "snapshot" }));
-    e.unsub?.(); e.unsub = undefined; e.doc = fresh; dropShadow(e);
+    e.unsub?.(); e.unsub = undefined; e.doc = fresh; dropShadow(e); this.onDrop?.(k);
     try { return this.importRemote(id, snap, false, keyHex); }
     finally {
       roots(fresh, k);
@@ -385,21 +413,25 @@ export class DocSet {
     const V = (old.oplogVersion().constructor as unknown as { parseJSON(m: Map<string, number>): unknown }).parseJSON(vv);
     const fresh = old.forkAt(old.vvToFrontiers(V as never)); fresh.setPeerId(this.peer);
     roots(fresh, k);
-    e.unsub?.(); e.unsub = undefined; e.doc = fresh; dropShadow(e); old.free();
+    e.unsub?.(); e.unsub = undefined; e.doc = fresh; dropShadow(e); old.free(); this.onDrop?.(k);
     e.last = vvOf(fresh).get(String(this.peer)) ?? 0;
     this.wire(e);
     queueMicrotask(() => this.hooks.changed(id, "import"));
     return true;
   }
-  importRemote(id: DocId, update: Uint8Array, own = false, opHashHex?: string, endVV?: Map<string, number>) {
+  importRemote(id: DocId, update: Uint8Array, own = false, opHashHex?: string, endVV?: Map<string, number>, meta?: ReturnType<typeof decodeImportBlobMeta>) {
     const k = hex(id);
     const isNew = !this.docs.has(k) && !this.cold.has(k);
     // a doc first seen from remote starts cold: nothing reads it until disk, an editor or an agent asks (ADR-04)
     if (isNew && !PIN.has(k) && this.io) this.cold.set(k, { id, snap: null, snapStored: false, pend: [], pendStored: false, pendLoaded: false, empty: true, used: ++this.tick });
     const c = this.cold.get(k);
     if (c) {
-      // a cold doc imports nothing: check the bytes parse, keep them (flag byte: own) for hydration
-      if (!endVV) decodeImportBlobMeta(update, false);   // the room parsed the header already when it passes endVV
+      // a cold doc imports nothing: bound the bytes by their header, keep them (flag byte: own) for hydration
+      if (!endVV) {
+        const m = decodeImportBlobMeta(update, false);
+        const bad = guardImportMeta(m, update.length);
+        if (bad) throw new Error(`remote update rejected: ${bad}`);
+      }
       c.pend.push(packPend(update, own, opHashHex)); c.empty = false; c.used = ++this.tick;
       this.hooks.changed(id, "import");
       return false;
@@ -412,8 +444,13 @@ export class DocSet {
     const doc = this.get(id);
     const before = vvOf(doc).get(me) ?? 0;
     let minted = false;
-    if (end > before) { this.repeer(this.hooks.mintPeer!(this.peer)); minted = true; }
-    try { doc.import(update); }
+    const clonedSelf = end > before;
+    if (clonedSelf) { this.repeer(this.hooks.mintPeer!(this.peer)); minted = true; }
+    try {
+      const bad = guardReusedOpIds(doc, update, meta);   // the room's decode (KILL-12); own entries too (U2)
+      if (bad) throw new Error(`remote update rejected: ${bad}`);
+      doc.import(update);
+    }
     catch (err) {
       // the same op ids with other content (a clone at the same counter): those ops cannot merge; leave the id behind
       if (mine && !minted && this.hooks.mintPeer && this.peer === BigInt(me)) this.repeer(this.hooks.mintPeer(this.peer));
@@ -485,7 +522,7 @@ export class DocSet {
   private freeRetired() { for (const d of this.retired.splice(0)) d.free(); }
   text(id: DocId): string { return this.get(id).getText("body").toString(); }
   frontiers(id: DocId): Frontiers { return toFrontiers(this.get(id).frontiers()); }
-  free() { this.freeRetired(); for (const e of this.docs.values()) { e.undo?.free(); dropShadow(e); e.doc.free(); } this.docs.clear(); this.cold.clear(); }
+  free() { this.freeRetired(); for (const [k, e] of this.docs) { e.undo?.free(); dropShadow(e); e.doc.free(); this.onDrop?.(k); } this.docs.clear(); this.cold.clear(); }
 }
 function fromSnap(snap: Uint8Array): LoroDoc { const d = new LoroDoc(); d.import(snap); return d; }
 function dropShadow(e: Hot) { e.shadow?.free(); e.shadow = undefined; e.exports = 0; }

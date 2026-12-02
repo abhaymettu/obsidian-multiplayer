@@ -22,4 +22,30 @@ describe("C5 joining a note share into a folder", () => {
     await clock.advance(3000);
     expect((sc as unknown as { rootPath: string }).rootPath).toBe("c/Mine.md");
   });
+
+  // design-gate U3 (0.2): PKT-3 shares canvases and bases as single-file shares too; the folder join kept only .md
+  // names, so Board.canvas landed as "Shared note.md" holding canvas JSON
+  it("keeps a canvas or base note's own name and extension", async () => {
+    const clock = new FakeClock(); const relay = new MemRelay({ now: () => clock.now() });
+    const va = new VirtualFS();
+    const canvas = '{"nodes":[{"id":"a","type":"text","text":"hi","x":0,"y":0,"width":200,"height":60}],"edges":[]}';
+    const base = "views:\n  - type: table\n    name: All\n";
+    va.offlineWrite("vault/Board.canvas", canvas); va.offlineWrite("vault/Tasks.base", base);
+    const a = makePeer(relay, clock, 61, { disk: va, name: "Alice" });
+    const sc = await a.engine.createShare("vault/Board.canvas", "note"), sbase = await a.engine.createShare("vault/Tasks.base", "note");
+    await clock.advance(500);
+    const vb = new VirtualFS(); const b = makePeer(relay, clock, 62, { disk: vb, name: "Bob" });
+    const hc = await b.engine.mountShare(await sc.makeLink(3), "Shared");
+    const hb = await b.engine.mountShare(await sbase.makeLink(3), "Team");
+    await clock.advance(3000);
+    expect((hc as unknown as { rootPath: string }).rootPath).toBe("Shared/Board.canvas");
+    expect((hb as unknown as { rootPath: string }).rootPath).toBe("Team/Tasks.base");
+    expect(JSON.parse(vb.text("Shared/Board.canvas") ?? "null")).toEqual(JSON.parse(canvas));
+    expect(vb.text("Team/Tasks.base")).toBe(base);
+    expect(vb.text("Shared/Shared note.md")).toBeNull();
+    const vc = new VirtualFS(); const c = makePeer(relay, clock, 63, { disk: vc, name: "Cy" });
+    const hm = await c.engine.mountShare(await sc.makeLink(3), "c/Mine.canvas");
+    await clock.advance(3000);
+    expect((hm as unknown as { rootPath: string }).rootPath).toBe("c/Mine.canvas");
+  });
 });

@@ -137,7 +137,10 @@ describe("KILL-04 structured data: 7-day offline frontmatter, canvas, bases (cor
     expect("legacy_flag" in fm).toBe(false);
     expect(fm.status).toBe("review");
     expect(fm.assignee).toBe("[[Abhay]]");
-    expect(fm.tags).toEqual(["core", "security", "mobile"]);
+    // two concurrent inserts after "core": Loro orders them by peer id, and the ingest peer hashes ALGO (2 since P0-1)
+    const tags = fm.tags as string[];
+    expect(tags[0]).toBe("core");
+    expect([...tags].sort()).toEqual(["core", "mobile", "security"]);
     expect(fm.title).toBe("Spec");
     expect(fm.broken).toEqual([1, 2]);
     expect(splitFm(spec)!.body).toContain("# Spec v2\n");

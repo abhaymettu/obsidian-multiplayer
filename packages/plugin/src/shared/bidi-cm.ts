@@ -4,8 +4,10 @@ import { Decoration, type DecorationSet, EditorView, MatchDecorator, ViewPlugin,
 import { BIDI_RE, bidiPill } from "./shield";
 
 export class BidiWidget extends WidgetType {
-  constructor(readonly ch: string) {
+  readonly ch: string;
+  constructor(ch: string) {
     super();
+    this.ch = ch;
   }
   override eq(o: BidiWidget): boolean {
     return o.ch === this.ch;

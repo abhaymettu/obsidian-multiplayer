@@ -1,7 +1,7 @@
 // createEngine (SPEC 4.1): shares, invites, links, revocation, editor binding, agent edits.
 import type {
   AgentKey, AgentMode, BoundDoc, DocId, EditorPort, Engine, EngineEvent, EngineOptions, FileSyncState, Frontiers, Invite, PolicyAgent, PolicyChange, PolicyView,
-  AuthorRun, DurablePoint, PresenceIn, ProposalInfo, QuarantineInfo, Role, RollbackResult, ShareHandle, TextDelta, VersionInfo,
+  AuthorRun, DurablePoint, PresenceIn, ProposalInfo, QuarantineInfo, Role, RollbackResult, ShareHandle, TextDelta, TransportPort, VersionInfo,
 } from "./ports.js";
 import * as W from "./wire/index.js";
 import * as C from "./crypto/index.js";
@@ -14,13 +14,15 @@ import { merge3 } from "./disk/merge3.js";
 import { applySplices, diffAlgo1 } from "./disk/algo1.js";
 import { bodyPrefix, ingestText, opaqueReason, projectText, utf8Strict } from "./disk/project.js";
 import { splitFm } from "./doc/fm.js";
-import { headerSpans, scratchJudge, type Scratch } from "./doc/inspect.js";
+import { Shadows, guardReusedOpIds, headerSpans, scratchJudge, type Scratch } from "./doc/inspect.js";
+import { scopeCovers, type SyncScope } from "./sync-scope.js";
 import { ScratchBag, forkHead, withFork } from "./doc/scratch.js";
 import { rollbackDoc } from "./doc/rollback.js";
-import { HANDOFFS_PATH, POLICY_DOC_ID, SLUG_RE, effective, isProtected, indexEffects, jailDisk, judgeAR1, judgeAR2, judgeAR4, policyOf, treeNodes, validateRelPath, type Effect, type Policy } from "./doc/rules.js";
+import { HANDOFFS_PATH, POLICY_DOC_ID, SLUG_RE, effective, isProtected, indexEffects, jailDisk, nfcDisk, judgeAR1, judgeAR2, judgeAR4, policyOf, treeNodes, validateRelPath, type Effect, type Policy } from "./doc/rules.js";
 import { Cursor, LoroMap, setGlobalMemoryBudget, type LoroDoc, type LoroTreeNode, type TreeID } from "loro-crdt";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { vvAt, vvOf } from "./doc/vv.js";
+import { TreeMirror } from "./doc/tree-mirror.js";
 const TE = new TextEncoder();
 const SEG_UNSAFE = /[\/\\\u0000-\u001f\u007f]/;
 const PERSIST_MS = 1000, PERSIST_MAX_MS = 5000, PERSIST_COST_FACTOR = 20;
@@ -81,9 +83,29 @@ const sameFr = (a: Array<{ peer: string; counter: number }>, b: Array<{ peer: st
 /** AINV-05 governor: trip at 20 within 60 s, 300 s silence, throttle at 12 within 30 s */
 export const LOOP_TRIP = 20, LOOP_TRIP_MS = 60_000, LOOP_SILENCE_MS = 300_000, LOOP_THROTTLE = 12, LOOP_THROTTLE_MS = 30_000;
 export type EngineMutant = "noModeRule" | "noPauseHold" | "allowAgentProtectedPaths" | "sponsorOverridesOwner" | "noSponsorCeiling" | "noSponsorCascade" | "noPathJail"
-  | "noPeerBinding" | "noInboundWipeGuard" | "naiveCheckoutRollback" | "perEditRandomAgentPeer" | "firstOnlyBatchRevoke" | "authedOnlyRecipients" | "hashOnlyGovernor" | "agentCheckpointQuorum" | "dense2dLcs" | "noDepthCap";
+  | "noPeerBinding" | "noInboundWipeGuard" | "naiveCheckoutRollback" | "perEditRandomAgentPeer" | "firstOnlyBatchRevoke" | "authedOnlyRecipients" | "hashOnlyGovernor" | "agentCheckpointQuorum" | "dense2dLcs" | "noDepthCap" | "randomDocId" | "byteExactPaths" | "noTreeMirror" | "noViewPatch";
 type Verdict = { code: string; rule: string; detail: string };
 const frJ = (x: unknown): C.FrontierIds => (Array.isArray(x) ? (x as Array<[string, number]>).map(([p, c]) => [BigInt(p), Number(c)] as [bigint, number]) : []);
+
+/** B5: an edit link's fragment carries the admission secret in the kEpoch slot and zeros in the linkSeed slot */
+const unopened = (f: W.FragmentBody) => f.role === 3 && !!f.linkSeed && f.linkSeed.every((b) => b === 0);
+/** Claim and open a single-use link's wrap box. The box also holds the link seed, so a spent link derives no cap key
+ *  (later rotations wrap to that key). */
+async function claimBox(t: TransportPort, relayUrl: string, f: W.FragmentBody): Promise<{ epoch: number; kEpoch: Uint8Array; linkSeed: Uint8Array }> {
+  const res = await t.http({ method: "GET", url: `${relayUrl.replace(/^ws/, "http")}/v1/box/${b64u(C.linkLookupKey(f.kEpoch))}`, headers: {} });
+  if (res.status !== 200) throw new C.CryptoError("ERR_LINK_SPENT", `box claim status ${res.status}`);
+  return C.openLinkBox(f.kEpoch, res.body);
+}
+/** Claim a single-use link once and return it opened (real kEpoch and link seed in the fragment): an opened link
+ *  mounts without a claim, so one agent key can serve several engine states (obmp-agent mount, one-shot, mcp). The
+ *  opened text is a reusable key until revoked or expired; keep it where the raw key was kept. Other invites come
+ *  back unchanged. */
+export async function claimLink(t: TransportPort, relayUrl: string, invite: Invite): Promise<Invite> {
+  const inv = C.parseInvite(invite);
+  if (inv.kind !== "link" || !unopened(inv.body)) return invite;
+  const opened = await claimBox(t, relayUrl, inv.body);
+  return "v1." + b64u(W.encodeFragmentBody({ ...inv.body, ...opened }));
+}
 
 export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine {
   // SPEC 4.3 item 6: Loro's instance-wide budget at 24 MiB on mobile (watermark: idle docs are reclaimed, imports never
@@ -92,6 +114,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
   const listeners = { status: new Set<(x: EngineEvent) => void>(), presence: new Set<(x: EngineEvent) => void>(), alert: new Set<(x: EngineEvent) => void>(), policy: new Set<(x: EngineEvent) => void>(), op: new Set<(x: EngineEvent) => void>() };
   const emit = (x: EngineEvent) => { const set = listeners[x.type]; for (const cb of set) { try { cb(x); } catch { /* listener errors never reach the engine */ } } };
   const handles = new Map<string, Share>();
+  let syncScope: SyncScope | null = o.syncScope ?? null;   // P0-5: what Obsidian Sync syncs (plugin)
   let device: { seed: Uint8Array; kxPriv: Uint8Array; nonceSecret: Uint8Array } | null = null;
 
   async function key(name: string, n = 32): Promise<Uint8Array> {
@@ -144,8 +167,12 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       this.room.headerSource = null;
       if (o.disk) this.disk = new DiskPeer(this.diskHost(o.disk));
     }
+    /** judge shadows of hot docs (P0-2): a live entry is judged on its doc's shadow, not on a fork per entry */
+    shadows = new Shadows(8);
     makeDocs(peer: bigint): DocSet {
       const d = this.makeDocsRaw(peer);
+      d.onDrop = (k) => this.shadows.drop(k);
+      d.onEvents = (doc, ev) => { if (this.mirror?.doc === doc) this.mirror.apply(ev); };
       // hydration cap (SPEC 4.3 item 3, ADR-04): evicted docs live in StorePort 'docs' (snapshot) and 'pend' (updates)
       const sk = (k: string) => `${this.roomIdB64u}:${k}`;
       const retry = async <T>(f: () => Promise<T>) => { try { return await f(); } catch (e) { if ((e as Error).name !== "InvalidStateError") throw e; await o.store.reopen(); return f(); } };
@@ -183,10 +210,10 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
           emit({ type: "alert", alert: { code: "PEER_ID_COLLISION", roomIdB64u: this.roomIdB64u, detail: "peer id reused remotely; minted a new one" } });
           return peer;
         },
-        localUpdate: (docId, u, meta) => { this.frDirty.add(hex(docId)); if (this.role >= 3) void this.room.submit(C.opPlain(docId, 1, u), W.FT.OP_DELTA, meta); this.schedulePersist(); if (eq(docId, INDEX_DOC_ID)) { this.viewCache = null; this.checkFiles(); } else this.disk?.onDocChanged(docId, false); },
+        localUpdate: (docId, u, meta) => { this.frDirty.add(hex(docId)); if (this.role >= 3) void this.room.submit(C.opPlain(docId, 1, u), W.FT.OP_DELTA, meta); this.schedulePersist(); if (eq(docId, INDEX_DOC_ID)) this.checkFiles(); else this.disk?.onDocChanged(docId, false); },
         changed: (id, by) => {
           this.frDirty.add(hex(id)); this.schedulePersist();
-          if (eq(id, INDEX_DOC_ID)) { this.viewCache = null; this.checkFiles(); if (by !== "localImport") { void Promise.resolve().then(() => this.moveBeatsDelete()); this.scheduleReconcile(); } }
+          if (eq(id, INDEX_DOC_ID)) { this.checkFiles(); if (by !== "localImport") { void Promise.resolve().then(() => { this.moveBeatsDelete(); this.foldTwins(); }); this.scheduleReconcile(); } }
           else if (by !== "localImport" && by !== "checkout") { this.untrashOnEdit(id); this.disk?.onDocChanged(id, true); }
         },
       });
@@ -215,7 +242,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
             const cap = a.capId ? b64u(a.capId) : undefined, oh = a.opHash ?? "";
             if (!a.checkpoint && x.onScratch && this.docs.isHot(a.docId)) this.scratch([a]);
             x.onImport?.(0, this.roomIdB64u, oh, cap);
-            try { if (a.checkpoint) this.docs.importSnapshot(a.docId, a.update, oh || undefined); else this.docs.importRemote(a.docId, a.update, a.replay === true, oh, a.endVV); }
+            try { if (a.checkpoint) this.docs.importSnapshot(a.docId, a.update, oh || undefined); else this.docs.importRemote(a.docId, a.update, a.replay === true, oh, a.endVV, a.meta); }
             catch (err) { if (err instanceof WebAssembly.RuntimeError) x.onTrap?.(this.roomIdB64u, oh, cap); throw err; }
             finally { x.onImport?.(1, this.roomIdB64u, oh, cap); }
             this.accepted(a);
@@ -299,7 +326,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       if (a.kind === 2) { this.keepProposal(a.docId, a.update, a.capId ?? undefined); a.confirm?.(); return; }
       const cap = a.capId ? b64u(a.capId) : undefined, oh = a.opHash ?? "";
       x.onImport?.(0, this.roomIdB64u, oh, cap);
-      try { this.docs.importRemote(a.docId, a.update, a.replay === true, oh, a.endVV); this.accepted(a); }
+      try { this.docs.importRemote(a.docId, a.update, a.replay === true, oh, a.endVV, a.meta); this.accepted(a); }
       catch (err) { if (err instanceof WebAssembly.RuntimeError) { x.onTrap?.(this.roomIdB64u, oh, cap); return; } if (oh) this.room.quarantine(this.quarDocOf(oh, a.docId), a.capId, `import failed: ${(err as Error).message}`); }
       finally { x.onImport?.(1, this.roomIdB64u, oh, cap); }
     }
@@ -312,7 +339,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         let list = all;
         if (all.some((a) => a.author && this.foreignSpans(a).length)) {
           const doc = this.docs.get(id);
-          const keep = scratchJudge(doc, all.map((a) => a.update), (i, sc, fork) => { const a = all[i]!; const f = a.author ? this.foreignSpans(a) : []; const bad = f.length ? this.verifyDerived(a.docId, sc, f, fork) : null; if (bad) this.rejectEntry(a, { code: "ERR_PEER_UNBOUND", rule: "PB", detail: bad }); return !bad; });
+          const keep = this.shadows.judgeMany(hex(id), doc, all.map((a) => a.update), (i, sc, fork) => { const a = all[i]!; const f = a.author ? this.foreignSpans(a) : []; const bad = f.length ? this.verifyDerived(a.docId, sc, f, fork) : null; if (bad) this.rejectEntry(a, { code: "ERR_PEER_UNBOUND", rule: "PB", detail: bad }); return !bad; });
           list = all.filter((_a, i) => keep[i]);
           if (!list.length) continue;
         }
@@ -321,14 +348,14 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         // a run of one (an idle live frame) takes the per-op path below, so a decode watchdog names its op hash
         if (list.length > 1) {
           x.onImport?.(0, this.roomIdB64u, "batch", undefined);
-          try { if (this.docs.isHot(id)) { this.docs.importRemoteBatch(id, list.map((a) => ({ update: a.update, own: a.replay === true, endVV: a.endVV }))); ok = true; for (const a of list) this.accepted(a); } }
+          try { if (this.docs.isHot(id)) { this.docs.importRemoteBatch(id, list.map((a) => ({ update: a.update, own: a.replay === true, endVV: a.endVV, meta: a.meta }))); ok = true; for (const a of list) this.accepted(a); } }
           catch (err) { if (err instanceof WebAssembly.RuntimeError) { x.onTrap?.(this.roomIdB64u, "batch", undefined); return; } }
           finally { x.onImport?.(1, this.roomIdB64u, "batch", undefined); }
         }
         if (!ok) for (const a of list) {     // one by one: a bad entry is quarantined alone, as on the unbatched path
           const cap = a.capId ? b64u(a.capId) : undefined, oh = a.opHash ?? "";
           x.onImport?.(0, this.roomIdB64u, oh, cap);
-          try { this.docs.importRemote(a.docId, a.update, a.replay === true, oh, a.endVV); this.accepted(a); }
+          try { this.docs.importRemote(a.docId, a.update, a.replay === true, oh, a.endVV, a.meta); this.accepted(a); }
           catch (err) { if (err instanceof WebAssembly.RuntimeError) { x.onTrap?.(this.roomIdB64u, oh, cap); return; } if (oh) this.room.quarantine(this.quarDocOf(oh, a.docId), a.capId, `import failed: ${(err as Error).message}`); else emit({ type: "alert", alert: { code: "ERR_DECODE_QUARANTINED", roomIdB64u: this.roomIdB64u, detail: `checkpoint doc: ${(err as Error).message}` } }); }
           finally { x.onImport?.(1, this.roomIdB64u, oh, cap); }
         }
@@ -387,7 +414,12 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       const paths = this.docPaths(b64u(docId));
       if (!paths.length && msgPath) paths.push(msgPath);
       if (!paths.length) return false;
-      return withFork(fork, [{ peer: String(ch.peer) as `${number}`, counter: ch.counter + ch.len - 1 }], (at) => paths.some((p) => hex(C.blake3(A(projectText(at, p)))) === b3));
+      const end = { peer: String(ch.peer) as `${number}`, counter: ch.counter + ch.len - 1 };
+      const hits = (at: LoroDoc) => paths.some((p) => hex(C.blake3(A(projectText(at, p)))) === b3);
+      // the usual case: the change is the judge shadow's only head, so the shadow is the projection point (no fork)
+      const head = fork.frontiers();
+      if (head.length === 1 && head[0]!.peer === end.peer && head[0]!.counter === end.counter) return hits(fork);
+      return withFork(fork, [end], hits);
     }
     private verifySponsored(au: NonNullable<Applied["author"]>) {
       return (cert: Uint8Array) => {
@@ -432,7 +464,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       }
       const before = this.docs.get(a.docId);
       let v: Verdict | null = null;
-      scratchJudge(before, [a.update], (_i, sc, fork) => {
+      this.shadows.judge(hex(a.docId), before, a.update, (_i, sc, fork) => {
         if (foreign.length) { const bad = this.verifyDerived(a.docId, sc, foreign, fork); if (bad) { v = { code: "ERR_PEER_UNBOUND", rule: "PB", detail: bad }; return true; } }
         if (pol) {
           const r = judgeAR1(policyOf(before), policyOf(fork), { capId: au.capId, role: au.role, agent, pub: au.pub, leaf: au.chain[0]! }, this.verifySponsored(au));
@@ -465,6 +497,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         }
         return true;
       });
+      if (v) this.shadows.drop(hex(a.docId));   // the shadow took the rejected entry; the doc never will
       return v;
     }
     judgeAt = new Map<string, number>();
@@ -510,6 +543,16 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     }
     /** C8: docs where an own acknowledged entry failed the rules every receiver applies */
     divergedDocs = new Set<string>();
+    /** P0-5: the plugin read Obsidian Sync's settings and found it syncing this share's folder (dual-channel mode) */
+    syncDual = false;
+    async setDual(on: boolean): Promise<void> { this.syncDual = on; this.applyDual(); }
+    /** dual-channel mode from Sync: an explicit setDual, or the engine's Sync scope covering this share's root */
+    dualWanted(): boolean { return this.syncDual || scopeCovers(syncScope, this.rec.rootPath); }
+    applyDual() { this.disk?.setDual(this.dualWanted()); }
+    // P0-4: local deletes the mass-delete guard held unsent (Share delete | Undo banner)
+    async heldDeletes(): Promise<string[]> { return this.disk?.heldDeletes() ?? []; }
+    async shareDeletes(): Promise<number> { const n = (await this.disk?.shareDeletes()) ?? 0; this.emitStatus(); return n; }
+    async undoDeletes(): Promise<number> { const n = (await this.disk?.undoDeletes()) ?? 0; this.emitStatus(); return n; }
     async diverged(): Promise<Array<{ docIdB64u: string; path?: string }>> { return [...this.divergedDocs].map((k) => ({ docIdB64u: b64u(unhex(k)), path: this.pathForDoc(unhex(k)) })); }
     /** C19: an agent key paused in the policy doc sends nothing; its queued ops go out on resume */
     private pausedLast = false;
@@ -646,7 +689,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       const self = this;
       return {
         // AINV-01 (1): every port call stays under the share root (the noPathJail null arm drops the whole jail)
-        disk: x.mutant?.noPathJail ? disk : jailDisk(disk, () => self.rec.rootPath), mutant: x.mutant?.noPathJail || x.mutant?.noInboundWipeGuard ? { noPathJail: x.mutant.noPathJail, noInboundWipeGuard: x.mutant.noInboundWipeGuard } : undefined,
+        disk: ((d: typeof disk) => (disk.normInsensitive ?? disk.caseInsensitive) && !x.mutant?.byteExactPaths ? nfcDisk(d, () => self.rec.rootPath) : d)(x.mutant?.noPathJail ? disk : jailDisk(disk, () => self.rec.rootPath)), mutant: x.mutant?.noPathJail || x.mutant?.noInboundWipeGuard ? { noPathJail: x.mutant.noPathJail, noInboundWipeGuard: x.mutant.noInboundWipeGuard } : undefined,
         clock: o.clock, store: o.store, room: this.roomIdB64u, deviceName: o.deviceName,
         get kind() { return self.rec.kind; }, get rootPath() { return self.rec.rootPath; },
         doc: (id) => this.docs.get(id),
@@ -740,10 +783,10 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         if (root && nid) {
           this.rec.noteDocId = nid; this.rec.kind = "note";
           // design-gate C5: mounted under a folder (the plugin's Join dialog), the note goes inside it under its own
-          // name; the name comes from the sharer, so only one plain .md segment is taken
-          if (!/\.md$/i.test(this.rec.rootPath)) {
+          // name; the name comes from the sharer, so only one plain .md, .canvas or .base segment is taken
+          if (!/\.(md|canvas|base)$/i.test(this.rec.rootPath)) {
             const nm = root.data.get("name");
-            const safe = typeof nm === "string" && /\.md$/i.test(nm) && nm !== ".md" && !/[\/\\\u0000-\u001f\u007f]/.test(nm) ? nm : "Shared note.md";
+            const safe = typeof nm === "string" && /^.+\.(md|canvas|base)$/i.test(nm) && !/[\/\\\u0000-\u001f\u007f]/.test(nm) ? nm : "Shared note.md";
             this.rec.rootPath = `${this.rec.rootPath.replace(/\/+$/, "")}/${safe}`;
           }
           void saveRec(this.rec);
@@ -764,10 +807,10 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       this.diskStarted = true;
       if (this.fallbackT) { o.clock.clearTimeout(this.fallbackT); this.fallbackT = null; }
       await this.disk.loadCanary();
+      this.disk.setDual(this.dualWanted());   // before the scan, so its merges already run in dual mode
       this.disk.start();
       await this.disk.coldStart().catch((e) => emit({ type: "alert", alert: { code: "DISK_SCAN_FAILED", roomIdB64u: this.roomIdB64u, detail: String((e as Error)?.message ?? e) } }));
-      if (this.role >= 3) await this.disk.writeCanary((n) => rnd(o, n));
-      this.disk.judgeBootCanaries();
+      await this.disk.cleanCanaries();   // P0-5: legacy canaries judged, then trashed; none written
     }
     /** Offline cold boot: scan after 10 s without a catch-up (ADR-19). */
     armDiskFallback() { if (this.disk && !this.diskStarted && !this.fallbackT) this.fallbackT = o.clock.setTimeout(() => { this.fallbackT = null; if (this.room.state === "offline") void this.startDisk(); else this.armDiskFallback(); }, 10_000); }
@@ -780,28 +823,33 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
      * One walk of the index tree per index version: live files (path <-> doc id) and every file node, trash included.
      * Lookups per file (fileState, blobRef, reconcile) stay O(1) on a 2,500-file share (KILL-05).
      */
-    private viewCache: { key: string; files: Array<{ rel: string; id: DocId }>; byRel: Map<string, DocId>; byId: Map<string, string>; nodes: Map<string, string>; meta: Map<string, Record<string, unknown>>; folders: Map<string, string> } | null = null;
+    /** P0-8: live file nodes that repeat an earlier node's doc_id (concurrent creates of one path), found by view() */
+    twinNodes: string[] = [];
+    /** A writer moves each twin file node to the trash (no trashed_from, so no rule brings it back). Every device folds
+     *  the same nodes, and a move to the trash is idempotent, so concurrent folds converge. */
+    foldTwins() {
+      if (this.rec.kind === "note" || this.role < 3) return;
+      this.view(); const l = this.twinNodes; if (!l.length) return;
+      const t = this.trashNode();
+      for (const id of l) { const n = this.nodeById(id); if (!n || n.isDeleted()) continue; try { n.move(t); n.data.set("twin", 1); } catch { /* already moved */ } }
+      this.docs.index().commit({ message: JSON.stringify({ kind: "fold-twins" }) });
+    }
+    private viewCache: { key: string; files: Array<{ rel: string; id: DocId }>; byRel: Map<string, DocId>; byId: Map<string, string>; nodes: Map<string, string>; meta: Map<string, Record<string, unknown>>; folders: Map<string, string>; folderPath: Map<string, string>; merged: Set<string> } | null = null;
     /**
      * Device projection of tree names (SPEC 7.4, 02 3.5): live siblings whose names collide under the comparison
      * key (NFC, plus case fold when DiskPort.caseInsensitive) keep the name for the lowest (lamport, peer) creation
      * id; the others project as `<name> (<6 hex>).<ext>`; characters matching DiskPort.illegalChars become %XX.
      * Paths in the view (byRel, files, relOf) are projected paths: what this device's disk holds.
      */
+    /** escaped segment per raw name (esc is pure for one disk port), and parsed doc id per stored doc_id string:
+     *  the view walk reads both for every node (P0-8 item 7, profiled 2026-12-01) */
+    private escMemo = new Map<string, string>(); private didMemo = new Map<string, DocId | null>();
+    private projCtx: { ci: boolean; nv: boolean; esc: (name: string) => string; idx: LoroDoc } | null = null;
     private project(sibs: JNode[]): Map<JNode, string> {
       const out = new Map<JNode, string>();
-      const dk = o.disk; const ci = !!dk?.caseInsensitive;
-      const ill = dk ? new RegExp(dk.illegalChars.source, dk.illegalChars.flags.replace(/[gy]/g, "")) : null;
-      // a name is exactly one path segment on every device: separators, NUL and control characters are always
-      // escaped, "." and ".." become %2E runs, an empty name is not projected (a remote WRITE peer chooses names)
-      const pct = (ch: string) => [...TE.encode(ch)].map((b) => "%" + b.toString(16).toUpperCase().padStart(2, "0")).join("");
-      const esc = (name: string) => {
-        const e = [...name].map((ch) => (SEG_UNSAFE.test(ch) || ill?.test(ch) ? pct(ch) : ch)).join("");
-        if (x.mutant?.noPathJail) return name;
-        return e === "." || e === ".." ? e.replace(/\./g, "%2E") : e;
-      };
+      const { ci, nv, esc, idx } = this.projCtx ?? this.projectCtx();
       const groups = new Map<string, JNode[]>();
       for (const n of sibs) { const nm = String(n.meta.name ?? ""); const k = ci ? nm.normalize("NFC").toLowerCase() : nm.normalize("NFC"); const g = groups.get(k); if (g) g.push(n); else groups.set(k, [n]); }
-      const idx = this.docs.index();
       const created = (n: JNode): [number, bigint] => {
         const [c, p] = n.id.split("@"); const ctr = Number(c);
         const ch = idx.getChangeAt({ peer: p as `${number}`, counter: ctr });
@@ -812,38 +860,122 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         g.forEach((n, i) => {
           const nm = String(n.meta.name ?? "");
           if (nm === "") return;
-          if (i === 0) { out.set(n, esc(nm)); return; }
+          // P0-8: folders of one name made on two devices at once are one folder on disk (their children merge);
+          // a file node holding the doc_id of an earlier one (a concurrent create of one path, deterministic doc_id)
+          // is the same file: not projected, and a writer folds it (foldTwins)
+          if (n.meta.kind !== "file") { const f = g.slice(0, i).find((m) => m.meta.kind !== "file" && out.has(m)); if (f) { out.set(n, out.get(f)!); return; } }
+          else if (typeof n.meta.doc_id === "string" && g.slice(0, i).some((m) => m.meta.kind === "file" && m.meta.doc_id === n.meta.doc_id)) { this.twinNodes.push(n.id); return; }
+          if (i === 0) { out.set(n, esc(nv ? nm.normalize("NFC") : nm)); return; }
           const h6 = hex(sha256(TE.encode(n.id))).slice(0, 6);
-          const dot = n.meta.kind === "file" ? nm.lastIndexOf(".") : -1;
-          out.set(n, esc(dot > 0 ? `${nm.slice(0, dot)} (${h6})${nm.slice(dot)}` : `${nm} (${h6})`));
+          const nm1 = nv ? nm.normalize("NFC") : nm;
+          const dot = n.meta.kind === "file" ? nm1.lastIndexOf(".") : -1;
+          out.set(n, esc(dot > 0 ? `${nm1.slice(0, dot)} (${h6})${nm1.slice(dot)}` : `${nm1} (${h6})`));
         });
       }
       return out;
     }
-    /** One walk per index version over `LoroTree.toJSON()`: no per-node WASM handles (each one holds Loro linear
-     *  memory until the JS GC frees it, which grew a recycled mobile Worker past ADR-04's 8 MiB on 2,500 files). */
+    /** The per-view constants of project(): case fold, NFC volume, the escaper (memoized per raw name), the index doc. */
+    private projectCtx() {
+      const dk = o.disk; const ci = !!dk?.caseInsensitive; const nv = this.nfcVolume();
+      const ill = dk ? new RegExp(dk.illegalChars.source, dk.illegalChars.flags.replace(/[gy]/g, "")) : null;
+      // a name is exactly one path segment on every device: separators, NUL and control characters are always
+      // escaped, "." and ".." become %2E runs, an empty name is not projected (a remote WRITE peer chooses names)
+      const pct = (ch: string) => [...TE.encode(ch)].map((b) => "%" + b.toString(16).toUpperCase().padStart(2, "0")).join("");
+      const esc0 = (name: string) => {
+        const e = [...name].map((ch) => (SEG_UNSAFE.test(ch) || ill?.test(ch) ? pct(ch) : ch)).join("");
+        if (x.mutant?.noPathJail) return name;
+        return e === "." || e === ".." ? e.replace(/\./g, "%2E") : e;
+      };
+      const memo = this.escMemo; if (memo.size > 200_000) memo.clear();
+      const esc = (name: string) => { let e = memo.get(name); if (e === undefined) { e = esc0(name); memo.set(name, e); } return e; };
+      return { ci, nv, esc, idx: this.docs.index() };
+    }
+    private docIdMemo(did: string): DocId | null {
+      let id = this.didMemo.get(did);
+      if (id === undefined) { if (this.didMemo.size > 200_000) this.didMemo.clear(); id = docIdOf(did); this.didMemo.set(did, id); }
+      return id;
+    }
+    /** P0-8 item 7: the index tree as plain JS, kept by the index doc's events (TreeMirror), built once per index
+     *  doc instance; a fresh index doc (snapshot import, rebuild) gets a fresh mirror. */
+    private mirror: TreeMirror | null = null;
+    /** One walk per structural index version over the tree mirror: no per-node WASM handles (each one holds Loro
+     *  linear memory until the JS GC frees it, which grew a recycled mobile Worker past ADR-04's 8 MiB on 2,500 files),
+     *  and no LoroTree.toJSON() (300 to 500 ms at 10,000 notes). A change to node meta other than name, kind and
+     *  doc_id (a blob key) keeps the view: its meta entries are the mirror's own objects. Mid-transaction (uncommitted
+     *  tree ops, which emit no event yet) the view is walked from toJSON() as before and kept only until the next
+     *  event batch. */
     view() {
       const idx = this.docs.index();
-      const key = JSON.stringify(idx.frontiers());
-      if (this.viewCache && this.viewCache.key === key) return this.viewCache;
-      const v = { key, files: [] as Array<{ rel: string; id: DocId }>, byRel: new Map<string, DocId>(), byId: new Map<string, string>(), nodes: new Map<string, string>(), meta: new Map<string, Record<string, unknown>>(), folders: new Map<string, string>() };
+      const pending = idx.getPendingTxnLength() > 0 || !!x.mutant?.noTreeMirror;
+      // fed by Docs.onEvents; a new index doc instance, or a mirror that missed a batch (frontiers moved without it), is rebuilt
+      if (!this.mirror || this.mirror.doc !== idx || (!pending && this.mirror.fr !== JSON.stringify(idx.frontiers()))) { this.mirror = new TreeMirror(idx, "tree", false); this.viewCache = null; }
+      const mr = this.mirror;
+      if (this.viewCache && (this.viewCache.key === `s${mr.version}` || this.viewCache.key === `b${mr.batches}`)) return this.viewCache;
+      if (this.viewCache && !pending && !x.mutant?.noViewPatch && this.patchView(this.viewCache, mr)) { this.viewCache.key = `s${mr.version}`; return this.viewCache; }
+      const key = pending ? `b${mr.batches}` : `s${mr.version}`;
+      const v = { key, files: [] as Array<{ rel: string; id: DocId }>, byRel: new Map<string, DocId>(), byId: new Map<string, string>(), nodes: new Map<string, string>(), meta: new Map<string, Record<string, unknown>>(), folders: new Map<string, string>(), folderPath: new Map<string, string>(), merged: new Set<string>() };
+      this.twinNodes = [];
       const walk = (nodes: JNode[], pre: string, live: boolean) => {
         const names = live ? this.project(nodes.filter((n) => n.meta.kind !== "trash")) : null;
+        const merged = new Map<string, JNode[]>();   // P0-8: same-name live folders walk their children as one list
         for (const n of nodes) {
           const kind = n.meta.kind; const did = n.meta.doc_id;
-          if (typeof did === "string" && !v.nodes.has(did)) { v.nodes.set(did, n.id); v.meta.set(did, n.meta); }
           const isLive = live && kind !== "trash";
           const name = names ? names.get(n) : undefined;
-          if (name === undefined && isLive) continue;            // empty name: not projected, nor anything under it
+          // a live file node wins the doc's node slot over a trashed twin met earlier in the walk
+          if (typeof did === "string" && (!v.nodes.has(did) || (isLive && name !== undefined && !v.byId.has(did) && kind === "file"))) { v.nodes.set(did, n.id); v.meta.set(did, n.meta); }
+          if (name === undefined && isLive) continue;            // empty name or a twin: not projected, nor anything under it
           const p = name === undefined ? "" : pre ? pre + "/" + name : name;
-          if (isLive && kind === "file" && typeof did === "string" && !v.byRel.has(p)) { const id = docIdOf(did); if (!id) continue; v.files.push({ rel: p, id }); v.byRel.set(p, id); v.byId.set(did, p); }
-          if (isLive && kind !== "file") v.folders.set(p, n.id);
+          if (isLive && kind === "file" && typeof did === "string") {
+            if (v.byId.has(did)) { this.twinNodes.push(n.id); continue; }   // a twin elsewhere in the tree: folded by a writer
+            if (!v.byRel.has(p)) { const id = this.docIdMemo(did); if (!id) continue; v.files.push({ rel: p, id }); v.byRel.set(p, id); v.byId.set(did, p); }
+          }
+          if (isLive && kind !== "file") { const m = merged.get(p); if (m) { m.push(...(n.children ?? [])); v.merged.add(p); continue; } merged.set(p, [...(n.children ?? [])]); v.folders.set(p, n.id); v.folderPath.set(n.id, p); continue; }
           walk(n.children ?? [], p, isLive);
         }
+        for (const [p, kids] of merged) walk(kids, p, true);
       };
-      walk(this.docs.tree().toJSON() as JNode[], "", true);
+      this.projCtx = this.projectCtx();
+      try { walk(pending ? this.docs.tree().toJSON() as JNode[] : mr.roots, "", true); } finally { this.projCtx = null; }
       this.viewCache = v;
       return v;
+    }
+    /** P0-8 item 7: bring a mirror-built view up to the mirror when every structural change since it is the create of
+     *  a new node whose name collides with no live sibling, under a live projected folder (or the root), holding a
+     *  doc_id no node holds yet: the full walk would give each such node exactly its own name under its parent's path,
+     *  so it is added in place, O(siblings). Any move, delete, rename or collision walks the whole mirror instead. */
+    private patchView(v: NonNullable<Share["viewCache"]>, mr: TreeMirror): boolean {
+      if (v.key[0] !== "s") return false;
+      const ents = mr.since(Number(v.key.slice(1))); if (!ents) return false;
+      const born = new Set<string>();
+      for (const e of ents) { if (e.t === "c") born.add(e.id); else if (e.t !== "k" || !born.has(e.id)) return false; }
+      const { ci, nv, esc } = this.projectCtx();
+      const keyOf = (nm: string) => (ci ? nm.normalize("NFC").toLowerCase() : nm.normalize("NFC"));
+      const adds: Array<{ n: { id: string; meta: Record<string, unknown> }; p: string; did: string | undefined; id: DocId | null }> = [];
+      const newFolders = new Map<string, string>(), newPaths = new Set<string>(), newDids = new Set<string>();
+      for (const id of born) {
+        const n = mr.get(id); if (!n || !n.attached) return false;
+        const nm = String(n.meta.name ?? ""), kind = n.meta.kind;
+        if (nm === "" || kind === "trash") return false;
+        const pre = n.parent === null ? "" : v.folderPath.get(n.parent.id) ?? newFolders.get(n.parent.id);
+        if (pre === undefined || v.merged.has(pre)) return false;   // under the trash, in a folder merged from two nodes (its names project across both), or not projected
+        const k = keyOf(nm);
+        for (const sib of n.parent ? n.parent.children : mr.roots) if (sib !== n && sib.meta.kind !== "trash" && keyOf(String(sib.meta.name ?? "")) === k) return false;
+        const p = pre ? pre + "/" + esc(nv ? nm.normalize("NFC") : nm) : esc(nv ? nm.normalize("NFC") : nm);
+        if (v.byRel.has(p) || v.folders.has(p) || newPaths.has(p)) return false;
+        const did = typeof n.meta.doc_id === "string" ? n.meta.doc_id : undefined;
+        if (did !== undefined && (v.nodes.has(did) || newDids.has(did))) return false;
+        if (did !== undefined) newDids.add(did);
+        newPaths.add(p);
+        if (kind !== "file") newFolders.set(n.id, p);
+        adds.push({ n, p, did, id: kind === "file" && did !== undefined ? this.docIdMemo(did) : null });
+      }
+      for (const a of adds) {
+        if (a.did !== undefined) { v.nodes.set(a.did, a.n.id); v.meta.set(a.did, a.n.meta); }
+        if (a.n.meta.kind !== "file") { v.folders.set(a.p, a.n.id); v.folderPath.set(a.n.id, a.p); }
+        else if (a.id && a.did !== undefined) { v.files.push({ rel: a.p, id: a.id }); v.byRel.set(a.p, a.id); v.byId.set(a.did, a.p); }
+      }
+      return true;
     }
     nodeById(tid: string | undefined): TreeNode | undefined { return tid === undefined ? undefined : this.docs.tree().getNodeByID(tid as TreeID); }
     nodeOf(id: DocId) {
@@ -1014,16 +1146,31 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     // ---------- paths ----------
     docIdFor(path: string, create: boolean): DocId {
       if (this.rec.kind === "note") return this.rec.noteDocId!;
-      const rel = path.startsWith(this.rec.rootPath + "/") ? path.slice(this.rec.rootPath.length + 1) : path;
+      const rel0 = path.startsWith(this.rec.rootPath + "/") ? path.slice(this.rec.rootPath.length + 1) : path;
+      const rel = this.nfcVolume() ? rel0.normalize("NFC") : rel0;
       const hit = this.view().byRel.get(rel); if (hit) return hit;
       if (!create) throw new Error(`no such path in share: ${path}`);
+      // the id walks the committed view: computed before folderNode/createNode add uncommitted nodes to the tree
+      const did = this.createDocId(rel);
       const parts = rel.split("/"); const name = parts.pop()!;
       const parent = this.folderNode(parts);
       const node = parent ? parent.createNode() : this.docs.tree().createNode();
-      node.data.set("name", name); node.data.set("kind", "file"); node.data.set("doc_id", b64u(rnd(o, 16)));
+      node.data.set("name", name); node.data.set("kind", "file"); node.data.set("doc_id", b64u(did));
       this.docs.index().commit();
       return unb64u(node.data.get("doc_id") as string);
     }
+    /** P0-8 (G1.4): a new file's doc_id is H128("obmp-create-v1" | room | NFC path | u32be(gen)), so two devices
+     *  creating one path offline (today's daily note) make one doc whose text merges. gen is the first generation
+     *  whose id no node of the index holds yet (a trashed or moved doc keeps its id: delete + recreate is gen + 1). */
+    createDocId(rel: string): DocId {
+      const nodes = this.view().nodes, room = unb64u(this.roomIdB64u), p = A(rel.normalize("NFC"));
+      for (let gen = 0; ; gen++) {
+        const id = x.mutant?.randomDocId ? rnd(o, 16) : C.H128(cat(A("obmp-create-v1"), room, u32(p.length), p, u32(gen)));
+        if (!nodes.has(b64u(id)) && !eq(id, INDEX_DOC_ID) && !eq(id, POLICY_DOC_ID)) return id;
+      }
+    }
+    /** P0-8: this device's volume treats NFC and NFD spellings as one name (DiskPort.normInsensitive) */
+    nfcVolume(): boolean { const dk = o.disk; return !!dk && (dk.normInsensitive ?? dk.caseInsensitive) && !x.mutant?.byteExactPaths; }
     pathForDoc(docId: DocId): string | undefined {
       if (this.rec.kind === "note") return eq(docId, this.rec.noteDocId!) ? this.rec.rootPath : undefined;
       const rel = this.view().byId.get(b64u(docId));
@@ -1040,10 +1187,22 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     }
     async makeLink(role: 1 | 3): Promise<string> {
       const linkSeed = rnd(o, 32); const lk = C.linkKeys(linkSeed);
-      const capId = rnd(o, 16); const certs = this.cert(capId, lk.pub, lk.kxPub, role, 1);
-      await this.keepMinted(capId, lk.kxPub, 0n);
+      const capId = rnd(o, 16);
+      // invite links are temporary access: the minted cert expires 24 h after issuance (B5)
+      const expiresAt = BigInt(Math.floor(o.clock.now() / 1000) + 86400);
+      const certs = this.cert(capId, lk.pub, lk.kxPub, role, 1, expiresAt);
+      await this.keepMinted(capId, lk.kxPub, expiresAt);
       const e = this.room.curEpoch; const kEpoch = this.room.o.keyring.get(e)!;
-      return C.makeLinkUrl(this.rec.roomId, { role, epoch: e, kEpoch, linkSeed, adminPub: this.rec.adminPub, certs });
+      if (role === 3) {
+        // single-use admission (B5): the fragment carries a random secret, the real kEpoch sits in a relay
+        // box sealed under HKDF(secret) and burned on the first claim. The relay never sees either plaintext.
+        const secret = rnd(o, 32);
+        const box = C.sealLinkBox(secret, e, kEpoch, linkSeed, o.random);
+        const res = await this.room.http("PUT", `/v1/rooms/${this.roomIdB64u}/box/${b64u(C.linkLookupKey(secret))}`, box);
+        if (res.status !== 200 && res.status !== 201) throw new Error(`box PUT ${res.status}`);
+        return C.makeLinkUrl(C.SHARE_ORIGIN, this.rec.roomId, { role, epoch: e, kEpoch: secret, linkSeed: new Uint8Array(32), adminPub: this.rec.adminPub, certs });
+      }
+      return C.makeLinkUrl(C.SHARE_ORIGIN, this.rec.roomId, { role, epoch: e, kEpoch, linkSeed, adminPub: this.rec.adminPub, certs });
     }
     async invite(memberKxPub: Uint8Array, memberSignPub: Uint8Array, role: Role): Promise<Invite> {
       const capId = rnd(o, 16); const certs = this.cert(capId, memberSignPub, memberKxPub, role, 0);
@@ -1142,8 +1301,17 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       pdoc.commit({ message: JSON.stringify({ kind: "register" }) });
       await this.awaitAck([POLICY_DOC_ID]);
       this.policyChanged();
-      const e = this.room.curEpoch;
-      const key = C.makeLinkUrl(this.rec.roomId, { role, epoch: e, kEpoch: this.room.o.keyring.get(e)!, linkSeed, adminPub: this.rec.adminPub, certs });
+      const e = this.room.curEpoch; const kEpoch = this.room.o.keyring.get(e)!;
+      if (role === 3) {
+        // same single-use admission as edit links (B5): the fragment carries the secret, the box the key
+        const secret = rnd(o, 32);
+        const box = C.sealLinkBox(secret, e, kEpoch, linkSeed, o.random);
+        const res = await this.room.http("PUT", `/v1/rooms/${this.roomIdB64u}/box/${b64u(C.linkLookupKey(secret))}`, box);
+        if (res.status !== 200 && res.status !== 201) throw new Error(`box PUT ${res.status}`);
+        const key = C.makeLinkUrl(C.SHARE_ORIGIN, this.rec.roomId, { role, epoch: e, kEpoch: secret, linkSeed: new Uint8Array(32), adminPub: this.rec.adminPub, certs });
+        return { key, capIdB64u: b64u(capId), expiresAt: exp, slug: q.slug, role };
+      }
+      const key = C.makeLinkUrl(C.SHARE_ORIGIN, this.rec.roomId, { role, epoch: e, kEpoch, linkSeed, adminPub: this.rec.adminPub, certs });
       return { key, capIdB64u: b64u(capId), expiresAt: exp, slug: q.slug, role };
     }
     /** AINV-09: one EPOCH_ROTATE for every cap (the `firstOnlyBatchRevoke` null arm revokes the first only) */
@@ -1422,7 +1590,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       try {
         const n = new DataView(b.buffer, b.byteOffset + 17).getUint32(0), end = 21 + 12 * n;
         const base = W.decodeCanonVV(b.subarray(17, end)).map(([peer, counter]) => ({ peer: String(peer) as `${number}`, counter }));
-        const t = withFork(doc, base, (f) => { f.import(b.subarray(end)); return projectText(f, path); });
+        const t = withFork(doc, base, (f) => { const upd = b.subarray(end); if (guardReusedOpIds(f, upd)) throw new Error("proposal update rejected by import guard"); f.import(upd); return projectText(f, path); });
         if (this.proposedTexts.size >= 256) this.proposedTexts.clear();
         this.proposedTexts.set(pid, t); return t;
       } catch { return undefined; }
@@ -1469,7 +1637,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       const base = W.decodeCanonVV(b.subarray(17, end)).map(([peer, counter]) => ({ peer: String(peer) as `${number}`, counter }));
       const upd = b.subarray(end);
       // C24: the whole file (frontmatter, structured kinds), projected and ingested as read() and the disk peer do
-      const proposed = withFork(doc, base, (f1) => { f1.import(upd); return projectText(f1, path); });
+      const proposed = withFork(doc, base, (f1) => { if (guardReusedOpIds(f1, upd)) throw new Error("proposal update rejected by import guard"); f1.import(upd); return projectText(f1, path); });
       const u = withFork(doc, base, (f2) => {
         const stable = this.docs.peer, vb = vvOf(f2), vh = vvOf(doc);
         f2.setPeerId((vb.get(String(stable)) ?? 0) === (vh.get(String(stable)) ?? 0) ? stable : C.boundPeer(this.rec.capId, new DataView(rnd(o, 4).buffer).getUint32(0) & 0x7fffffff));
@@ -1757,12 +1925,15 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       try { const id = this.docIdFor(path, false); if (this.disk && this.diskStarted) return this.disk.state(id); return this.docs.has(id) ? "CLEAN" : "BEHIND"; } catch { return "BEHIND"; }
     }
     safetyFingerprint(): string { return this.room.safetyFingerprint(); }
+    safetySeq(): string { return this.room.head.seq.toString(); }
     files(): string[] {
       if (this.rec.kind === "note") return [basename(this.rec.rootPath)];
       return this.view().files.map((f) => f.rel).filter((p) => !CANARY_RE.test(p.slice(p.lastIndexOf("/") + 1))).sort();
     }
     lastFiles = "";
-    checkFiles() { const f = JSON.stringify(this.files()); if (f !== this.lastFiles) { this.lastFiles = f; void o.store.put("docids", this.roomIdB64u, enc(this.allDocIds())).catch(() => undefined); this.emitStatus(); } }
+    /** the view key checkFiles last compared at: a change that kept the view (a blob key) skips the sort of every path */
+    private filesAt: unknown = null; private filesKey = "";
+    checkFiles() { const vw = this.rec.kind === "note" ? null : this.view(); if (vw && vw === this.filesAt && vw.key === this.filesKey) return; this.filesAt = vw; this.filesKey = vw?.key ?? ""; const f = JSON.stringify(this.files()); if (f !== this.lastFiles) { this.lastFiles = f; void o.store.put("docids", this.roomIdB64u, enc(this.allDocIds())).catch(() => undefined); this.emitStatus(); } }
     allDocIds(): Uint8Array[] { return this.docs.ids(); }
     emitStatus() { emit({ type: "status", roomIdB64u: this.roomIdB64u, state: this.state, epoch: this.room.curEpoch, headSeq: Number(this.room.head.seq) }); }
   }
@@ -1841,14 +2012,16 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       const f = inv.body;
       const leaf = W.decodeCapCert(f.certs[0]);
       const roomId = leaf.roomId;
-      C.verifyChain(f.certs, { roomId, adminPub: f.adminPub });
+      C.verifyChain(f.certs, { roomId, adminPub: f.adminPub, entryTsMs: BigInt(o.clock.now()) });
       // the outer role byte is not covered by any signature: the leaf cert's role is the role (design-gate plain 8)
       if (f.role !== leaf.role) throw new Error("link role does not match its cert");
-      let seed = d.seed, kxPriv = d.kxPriv;
-      if (inv.kind === "link") { const lk = C.linkKeys(f.linkSeed!); seed = lk.signSeed; kxPriv = lk.kxPriv; if (!eq(lk.pub, leaf.subjectPub)) throw new Error("link seed does not match its cert"); }
-      else if (!eq(C.edPub(d.seed), leaf.subjectPub)) throw new Error("invite was issued to another device key");
       const existing = handles.get(b64u(roomId)); if (existing) return existing;
-      const rec: ShareRec = { roomId, adminPub: f.adminPub, role: f.role as Role, capId: leaf.capId, chain: f.certs, seed, kxPriv, keyring: [[f.epoch, f.kEpoch]], rootPath, kind: "folder", joined: false };
+      let epoch = f.epoch, kEpoch = f.kEpoch, linkSeed = f.linkSeed;
+      if (inv.kind === "link" && unopened(f)) ({ epoch, kEpoch, linkSeed } = await claimBox(o.transport, o.relayUrl, f));
+      let seed = d.seed, kxPriv = d.kxPriv;
+      if (inv.kind === "link") { const lk = C.linkKeys(linkSeed!); seed = lk.signSeed; kxPriv = lk.kxPriv; if (!eq(lk.pub, leaf.subjectPub)) throw new Error("link seed does not match its cert"); }
+      else if (!eq(C.edPub(d.seed), leaf.subjectPub)) throw new Error("invite was issued to another device key");
+      const rec: ShareRec = { roomId, adminPub: f.adminPub, role: f.role as Role, capId: leaf.capId, chain: f.certs, seed, kxPriv, keyring: [[epoch, kEpoch]], rootPath, kind: "folder", joined: false };
       await saveRec(rec);
       const s = await open(rec, true);
       s.armDiskFallback();
@@ -1856,8 +2029,10 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       return s;
     },
     shares() { return [...handles.values()]; },
-    async suspend() { await ready; for (const s of handles.values()) { await s.persistDocs().catch(() => undefined); await s.room.suspend(); } },
+    async suspend(o?: { drainMs?: number }) { await ready; for (const s of handles.values()) { await s.persistDocs().catch(() => undefined); await s.room.suspend(o); } },
     async resume() { await ready; for (const s of handles.values()) await s.room.resume(); },
+    async setSyncScope(s) { syncScope = s; for (const h of handles.values()) h.applyDual(); },
+    setName(name, initials) { o.deviceName = name; o.initials = initials; },
     async dispose() { for (const s of handles.values()) { s.disk?.stop(); for (const t of [s.reconcileT, s.fallbackT, s.persistT, s.expiryT]) if (t) o.clock.clearTimeout(t); await s.persistDocs().catch(() => undefined); await s.room.stop(); s.docs.free(); } handles.clear(); },
     on(ev, cb) { listeners[ev].add(cb); return () => listeners[ev].delete(cb); },
   };

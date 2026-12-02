@@ -17,12 +17,13 @@ CREATE TABLE IF NOT EXISTS attests(room_id BLOB, ckpt_id BLOB, cap_id BLOB, kind
 CREATE TABLE IF NOT EXISTS caps(room_id BLOB, cap_id BLOB, chain BLOB NOT NULL, first_seq INTEGER, PRIMARY KEY(room_id, cap_id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS stamps(room_id BLOB, device_tag BLOB, file_tag BLOB, slot INTEGER, record BLOB, PRIMARY KEY(room_id, device_tag, file_tag, slot)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS blobs(room_id BLOB, blob_id BLOB, size INTEGER, created_ms INTEGER, PRIMARY KEY(room_id, blob_id));
+CREATE TABLE IF NOT EXISTS boxes(lookup BLOB PRIMARY KEY, room_id BLOB NOT NULL, body BLOB NOT NULL, created_ms INTEGER NOT NULL) WITHOUT ROWID;
 ";
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let c = Connection::open(path)?;
     c.pragma_update(None, "journal_mode", "WAL")?;
-    c.pragma_update(None, "synchronous", "NORMAL")?;
+    c.pragma_update(None, "synchronous", "FULL")?;
     c.busy_timeout(std::time::Duration::from_secs(10))?;
     c.execute_batch(SCHEMA)?;
     migrate(&c)?;
@@ -225,6 +226,11 @@ pub fn op_ack_for(c: &Connection, room_id: &[u8], op_id: &[u8]) -> rusqlite::Res
 #[allow(clippy::too_many_arguments)]
 pub fn append(c: &mut Connection, room_id: &[u8], e: &SeqEntry, op_id: Option<&[u8]>, cap_id: Option<&[u8]>, new_epoch: Option<u32>, revoked: &[[u8; 16]]) -> rusqlite::Result<()> {
     let tx = c.transaction()?;
+    append_in_tx(&tx, room_id, e, op_id, cap_id, new_epoch, revoked)?;
+    tx.commit()
+}
+
+fn append_in_tx(tx: &rusqlite::Transaction<'_>, room_id: &[u8], e: &SeqEntry, op_id: Option<&[u8]>, cap_id: Option<&[u8]>, new_epoch: Option<u32>, revoked: &[[u8; 16]]) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO log(room_id, seq, epoch, entry_type, op_id, cap_id, chain_hash, ts_ms, entry) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         params![room_id, e.seq as i64, e.epoch as i64, e.entry_type as i64, op_id, cap_id, &e.chain_hash[..], e.ts_ms as i64, &e.entry],
@@ -239,6 +245,24 @@ pub fn append(c: &mut Connection, room_id: &[u8], e: &SeqEntry, op_id: Option<&[
         Some(ep) => tx.execute("UPDATE rooms SET head_seq=?2, head_hash=?3, cur_epoch=?4 WHERE room_id=?1", params![room_id, e.seq as i64, &e.chain_hash[..], ep as i64])?,
         None => tx.execute("UPDATE rooms SET head_seq=?2, head_hash=?3 WHERE room_id=?1", params![room_id, e.seq as i64, &e.chain_hash[..]])?,
     };
+    Ok(())
+}
+
+pub struct OpAppend<'a> {
+    pub entry: &'a SeqEntry,
+    pub op_id: &'a [u8],
+    pub cap_id: &'a [u8],
+}
+
+/// Append one batch of ops in a single transaction, so their commit shares one WAL fsync.
+pub fn append_ops(c: &mut Connection, room_id: &[u8], ops: &[OpAppend<'_>]) -> rusqlite::Result<()> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let tx = c.transaction()?;
+    for op in ops {
+        append_in_tx(&tx, room_id, op.entry, Some(op.op_id), Some(op.cap_id), None, &[])?;
+    }
     tx.commit()
 }
 
@@ -297,4 +321,26 @@ pub fn ckpt(c: &Connection, room_id: &[u8], id: &[u8]) -> rusqlite::Result<Optio
         },
     )
     .optional()
+}
+
+/// B5 single-use edit-link box: first write wins, a second put of the same lookup key is a conflict.
+pub fn box_put(c: &Connection, lookup: &[u8], room_id: &[u8], body: &[u8], now_ms: u64) -> rusqlite::Result<bool> {
+    let n = c.execute("INSERT OR IGNORE INTO boxes(lookup, room_id, body, created_ms) VALUES(?1,?2,?3,?4)", params![lookup, room_id, body, now_ms as i64])?;
+    Ok(n == 1)
+}
+
+/// B5 claim: the read and the burn are one transaction, so two concurrent claims cannot both succeed.
+pub fn box_claim(c: &mut Connection, lookup: &[u8]) -> rusqlite::Result<Option<Vec<u8>>> {
+    let tx = c.transaction()?;
+    let body: Option<Vec<u8>> = tx.query_row("SELECT body FROM boxes WHERE lookup=?1", params![lookup], |r| r.get(0)).optional()?;
+    if body.is_some() {
+        tx.execute("DELETE FROM boxes WHERE lookup=?1", params![lookup])?;
+    }
+    tx.commit()?;
+    Ok(body)
+}
+
+/// Delete unclaimed boxes older than the link lifetime; returns how many rows went away.
+pub fn boxes_expire(c: &Connection, room_id: &[u8], before_ms: u64) -> rusqlite::Result<usize> {
+    c.execute("DELETE FROM boxes WHERE room_id=?1 AND created_ms<?2", params![room_id, before_ms as i64])
 }

@@ -15,7 +15,7 @@ describe("cold-start guards", () => {
     await w.settle(3000);
     for (const [rel, body] of Object.entries(FILES)) expect(bob.text(rel)).toBe(body);
     await bob.peer.engine.dispose();
-    for (const p of bob.vfs.paths()) if (p.startsWith(bob.root + "/")) bob.vfs.offlineDelete(p);   // the folder is gone (moved away, unmounted)
+    bob.vfs.removeDir(bob.root);   // the folder is gone (moved away, unmounted)
     await bob.restart(); await w.settle(5000);
     expect(bob.peer.alerts()).toContain("ERR_MASS_DELETE");
     for (const [rel, body] of Object.entries(FILES)) expect(alice.text(rel), rel).toBe(body);

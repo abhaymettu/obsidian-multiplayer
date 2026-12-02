@@ -105,6 +105,10 @@ export class NodeDiskPort implements DiskPort {
     }
     return out;
   }
+  async exists(p: string): Promise<boolean> {
+    const r = this.rel(p.replace(/\/+$/, "")); if (r === null) return false;
+    return r === "" ? fsp.stat(this.dir).then(() => true, () => false) : this.jail.exists(r).catch(() => false);
+  }
   async read(p: string): Promise<Uint8Array | null> {
     const r = this.rel(p); if (r === null || this.skip(r)) return null;
     return this.jail.readFile(r).catch((e) => { if ((e as { code?: string }).code === "NOT_FOUND") return null; throw e; });

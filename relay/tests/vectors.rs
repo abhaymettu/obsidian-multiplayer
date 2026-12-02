@@ -14,6 +14,17 @@ use serde_json::Value;
 use sha2::Sha256;
 use std::time::Duration;
 
+/// Padme padded length, same construction as packages/core/src/crypto/obre1.ts padmeLen.
+fn padme_len(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let e = 63 - (len as u64).leading_zeros() as usize;
+    let sb = if e == 0 { 0 } else { 64 - (e as u64).leading_zeros() as usize };
+    let mask = (1usize << (e - sb)) - 1;
+    (len + mask) & !mask
+}
+
 fn vectors() -> Value {
     let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../contracts/obre1-vectors.json");
     serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
@@ -240,7 +251,7 @@ fn build_op(v: &Value, k: &K, i: usize, ctr: u64, parents: &[[u8; 32]], update: 
     let rand32 = fixed(&format!("rand.op{}", i + 1));
     let nonce = &hm(&k.k_nonce, &[b"obre1-nonce-v1", &rand32, &u64b(ctr), &u32b(0), &[ft::OP_DELTA], &sha(&[&padded])])[..24];
     let op_id: [u8; 16] = fixed(&format!("op_id.{}", i + 1))[..16].try_into().unwrap();
-    let mut aad = [&[1u8, ft::OP_DELTA][..], &k.room, &u32b(0), &op_id, &k.bob_cap, &[parents.len() as u8]].concat();
+    let mut aad = [&[2u8, ft::OP_DELTA][..], &k.room, &u32b(0), &op_id, &k.bob_cap, &0u64.to_be_bytes(), &[0u8; 16], &[parents.len() as u8]].concat();
     for p in parents {
         aad.extend_from_slice(p);
     }
@@ -255,7 +266,7 @@ fn build_op(v: &Value, k: &K, i: usize, ctr: u64, parents: &[[u8; 32]], update: 
     assert_eq!(hx(v, &format!("{p}.ct_with_tag")), ct);
     assert_eq!(hx(v, &format!("{p}.t_commit")), t_commit);
     assert_eq!(hx(v, &format!("{p}.author_sig")), s);
-    let mut body = [&op_id[..], &k.bob_cap, &[parents.len() as u8]].concat();
+    let mut body = [&op_id[..], &k.bob_cap, &0u64.to_be_bytes(), &[0u8; 16], &[parents.len() as u8]].concat();
     for q in parents {
         body.extend_from_slice(q);
     }
@@ -409,7 +420,7 @@ fn checkpoint_attachment_fragment_peers_stamp() {
     let plain: Vec<u8> = (0..5000u32).map(|i| (i & 0xff) as u8).collect();
     let mut ap = plain.clone();
     ap.push(0x80);
-    ap.resize(5001usize.div_ceil(4096) * 4096, 0);
+    ap.resize(padme_len(5001), 0);
     assert_eq!(n(&v, "attachment.padded_len") as usize, ap.len());
     let anonce = [&[0u8; 4][..], &u64b(0)].concat();
     let abid = &fixed("attach.blob_id")[..16];

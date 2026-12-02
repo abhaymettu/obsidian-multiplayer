@@ -14,13 +14,12 @@ async function run(o: { bindAlice?: boolean; inLag?: number; dropEvery?: number;
   const alice = makeWorkerPeer(relay, clock, o.seed, { name: "Alice" });
   const sa = await alice.engine.createShare("notes/k12.md", "note");
   await clock.advance(200);
-  const link = await sa.makeLink(3);
   let ea: MemEditor | null = null;
   if (o.bindAlice) { ea = new MemEditor(new Uint8Array(16)); await sa.bind("notes/k12.md", ea); }
   const ws: Array<{ ed: MemEditor; b: BoundDoc; p: ReturnType<typeof makePeer>; rng: SeededRng; n: number }> = [];
   for (let i = 0; i < N_WRITERS; i++) {
     const p = makePeer(relay, clock, o.seed * 10 + i + 1, { name: `Agent${i}` });
-    const s = await p.engine.mountShare(link, `a${i}/k12.md`);
+    const s = await p.engine.mountShare(await sa.makeLink(3), `a${i}/k12.md`);
     await clock.advance(300);
     const ed = new MemEditor(new Uint8Array(16));
     const b = await s.bind(`a${i}/k12.md`, ed);

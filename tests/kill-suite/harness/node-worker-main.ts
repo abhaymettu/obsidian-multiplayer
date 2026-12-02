@@ -2,7 +2,8 @@
 // LoroDoc.import (or importBatch holding an update) whose bytes contain the marker spin forever, as a decoder stuck
 // in a bomb would.
 import { parentPort, workerData } from "node:worker_threads";
-// core's worker entry first: its WASM probe must see loro-crdt instantiate (SPEC 4.3 item 4)
+// the test-only WASM probe first: it must see loro-crdt instantiate (SPEC 4.3 item 4)
+import "./wasm-probe-node.js";
 import { serveEngine } from "@obsidian-mp/core/worker";
 import { LoroDoc } from "loro-crdt";
 

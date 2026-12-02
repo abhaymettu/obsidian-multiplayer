@@ -1,21 +1,38 @@
-// The plugin's engine (SPEC 4.3): createWorkerEngine on the UI thread, serveEngine in a Worker started from a Blob
-// URL of the bundled engine-worker-main.ts. The Worker starts on the first share use, never in onload (SPEC 8).
+// The plugin's engine (SPEC 4.3): compressed worker and WASM payloads inflate on first spawn, never in onload.
 import type { Engine, EngineOptions } from "./api";
 import { createWorkerEngine } from "../../core/src/worker/client";
-import workerSource from "obmp:engine-worker";
+import type { WorkerHandle } from "../../core/src/worker/rpc";
+import payload from "obmp:engine-payload";
+import { inflatePart, type PackedPart } from "./payload-codec";
 
-let url: string | null = null;
+type Inflate = (p: PackedPart) => Promise<Uint8Array>;
 
-export function spawnEngineWorker() {
-  url ??= URL.createObjectURL(new Blob([workerSource], { type: "text/javascript" }));
-  const w = new Worker(url, { name: "obsidian-multiplayer engine" });
+function spawnEngineWorker(inflate: Inflate = inflatePart): WorkerHandle {
+  let dead = false;
+  let worker: Worker | null = null;
+  const queue: unknown[] = [];
+  const listeners: Array<(m: unknown) => void> = [];
+  void (async () => {
+    const [js, wasm] = await Promise.all([inflate(payload.worker), inflate(payload.wasm)]);
+    if (dead) return;
+    const url = URL.createObjectURL(new Blob([js as unknown as BlobPart], { type: "text/javascript" }));
+    const w = new Worker(url, { name: "obsidian-multiplayer engine" });
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+    if (dead) { w.terminate(); return; }
+    worker = w;
+    w.addEventListener("message", (e) => { for (const cb of listeners) cb(e.data); });
+    w.postMessage({ t: "wasm", bytes: wasm }, [wasm.buffer]);
+    for (const m of queue.splice(0)) w.postMessage(m);
+  })().catch((e) => { console.error("[obsidian-multiplayer] engine payload failed", e); });
   return {
-    post: (m: unknown) => w.postMessage(m),
-    onMessage: (cb: (m: unknown) => void) => w.addEventListener("message", (e) => cb(e.data)),
-    terminate: () => w.terminate(),
+    post: (m: unknown) => { if (!dead) { if (worker) worker.postMessage(m); else queue.push(m); } },
+    onMessage: (cb: (m: unknown) => void) => { listeners.push(cb); },
+    terminate: () => { dead = true; worker?.terminate(); queue.length = 0; },
   };
 }
 
-export function createEngine(o: EngineOptions): Engine {
-  return createWorkerEngine({ ...o, spawn: spawnEngineWorker });
+export interface EngineHooks { spawn?: () => WorkerHandle; inflate?: Inflate }
+export function createEngine(o: EngineOptions, hooks: EngineHooks = {}): Engine {
+  return createWorkerEngine({ ...o, spawn: hooks.spawn ?? (() => spawnEngineWorker(hooks.inflate)) });
 }
+export { spawnEngineWorker };

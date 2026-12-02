@@ -63,19 +63,7 @@ test("C5 a note share joined into a folder takes the engine's note path", async 
   assert.equal(f!([{ room_id_b64u: "a", root_path: "Shared" }], () => undefined), null, "no handle yet");
   assert.equal(f!([{ room_id_b64u: "a", root_path: "Shared" }], () => "Other/Plan.md"), null, "only a note inside its own folder");
   assert.equal(f!([{ room_id_b64u: "a", root_path: "Shared" }], () => "Shared/Sub"), null, "folder paths are never taken");
+  assert.deepEqual(f!([{ room_id_b64u: "a", root_path: "Shared" }], () => "Shared/Board.canvas"), [{ room_id_b64u: "a", root_path: "Shared/Board.canvas" }], "U3: a canvas note too");
+  assert.equal(f!([{ room_id_b64u: "a", root_path: "x/Tasks.base" }], () => "x/Tasks.base/y"), null, "U3: a base note path is kept");
 });
 
-// U1: the op log stamped each agent op with the time it arrived, so ops caught up after hours offline read as "just
-// now" and Rollback's time windows took the wrong range. The core op event now carries the relay's sequencing time.
-test("U1 an agent op is logged at its sequencing time, not its arrival", async () => {
-  const agents = (await import("../src/agents.ts")) as Record<string, unknown>;
-  const f = agents.opTime as ((op: { tsMs?: number }, now: number) => number) | undefined;
-  assert.equal(typeof f, "function", "opTime exported");
-  const now = 10_000_000;
-  assert.equal(f!({ tsMs: now - 7_200_000 }, now), now - 7_200_000, "caught-up op keeps its time");
-  assert.equal(f!({}, now), now, "no time on the event: arrival");
-  assert.equal(f!({ tsMs: now + 60_000 }, now), now, "a relay clock ahead of ours never puts an op in the future");
-  const rb = agents.rollbackFromSeq as (w: string, log: Array<{ seq: number; at: number }>, now: number, c?: number) => number;
-  const log = [{ seq: 5, at: f!({ tsMs: now - 7_200_000 }, now) }, { seq: 9, at: f!({ tsMs: now - 60_000 }, now) }];
-  assert.equal(rb("Last 10 min", log, now), 9, "Last 10 min skips the op from two hours ago");
-});

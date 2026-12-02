@@ -29,6 +29,7 @@ export const FLOOD_FLUSH_MAX_MS = 1000;
 const FLOOD_COST_FACTOR = 20;
 const FLOOD_CALLS_PER_S = 30;
 export const FENCE_HOLD_MAX_MS = 4000; // 04 FM-14 defence 3 grace window
+export const IME_HOLD_MAX_MS = 5000;
 const PRESENCE_THROTTLE_MS = 50;
 
 export interface BindingOptions {
@@ -79,6 +80,8 @@ export class RemoteBinding {
   private humanOpAt = -Infinity;
   private flushingAgent = false;
   private peersDirty = false;
+  private imeHeld = false;
+  private imeTimer: unknown = null;
   private readonly now: () => number;
   ghost: { pos: number; text: string } | null = null;
 
@@ -102,6 +105,49 @@ export class RemoteBinding {
     this.sendPresence();
   }
 
+  private static hitLine(from: number, to: number, lf: number, lt: number): boolean {
+    return from === to ? from >= lf && from <= lt : from <= lt && to >= lf;
+  }
+
+  /** While IME composition owns a line, hold only remote work touching it; apply the rest in editor coordinates. */
+  private applyRemoteComposing(view: EditorView, specs: Array<{ from: number; to: number; insert: string }>, cs: ChangeSet, scrollAnchor: boolean): void {
+    const head = view.state.selection.main.head;
+    const line = view.state.doc.lineAt(head);
+    const map = (p: number) => this.pending ? this.pending.mapPos(p, 1) : p;
+    const lf = map(line.from), lt = map(line.to);
+    // remote positions are engine coordinates (pending applied); a delta touching text still pending cannot be
+    // mapped back into the editor without losing it, so it waits with the pending text
+    const touched: Array<[number, number]> = [];
+    this.pending?.iterChangedRanges((_fa, _ta, fb, tb) => touched.push([fb, tb]));
+    const hit = specs.some((c) => RemoteBinding.hitLine(c.from, c.to, lf, lt) || touched.some(([f, t]) => RemoteBinding.hitLine(c.from, c.to, f, t)));
+    if (hit) {
+      this.pending = this.pending ? this.pending.compose(cs) : cs;
+      this.anchorHint ||= scrollAnchor;
+      if (!this.imeHeld) {
+        this.imeHeld = true;
+        this.imeTimer = setTimeout(() => this.endComposition(), IME_HOLD_MAX_MS);
+      }
+      return;
+    }
+    let out = specs;
+    if (this.pending && !this.pending.empty) {
+      const inv = this.pending.invertedDesc;
+      out = specs.map((c) => ({ from: inv.mapPos(c.from, -1), to: inv.mapPos(c.to, 1), insert: c.insert }));
+    }
+    const apply = ChangeSet.of(out, view.state.doc.length);
+    view.dispatch({ changes: apply, annotations: [Transaction.addToHistory.of(false), Transaction.remote.of(true), mpRemote.of(true)], filter: false });
+    if (this.pending) this.pending = this.pending.map(apply, true);
+  }
+
+  /** Release composition-held remote text. Called by compositionend and by the five-second guard. */
+  endComposition(): void {
+    if (this.imeTimer) clearTimeout(this.imeTimer as ReturnType<typeof setTimeout>);
+    this.imeTimer = null;
+    if (!this.imeHeld) return;
+    this.imeHeld = false;
+    this.flush(true);
+  }
+
   engineText(): string {
     const doc = this.view?.state.doc ?? Text.empty;
     return (this.pending ? this.pending.apply(doc) : doc).toString();
@@ -118,6 +164,7 @@ export class RemoteBinding {
       return { from, to, insert: c.insert };
     });
     const cs = ChangeSet.of(specs, base);
+    if ((view as EditorView & { composing?: boolean }).composing) return this.applyRemoteComposing(view, specs, cs, scrollAnchor);
     this.pending = this.pending ? this.pending.compose(cs) : cs;
     this.anchorHint ||= scrollAnchor;
     const t = this.now();
@@ -258,6 +305,7 @@ export class RemoteBinding {
       this.peersDirty = false;
       effects.push(peersChanged.of(null));
     }
+    if (this.imeHeld && !force) return;
     if (!this.pending || this.pending.empty) {
       this.pending = this.pending && this.pending.empty ? null : this.pending;
       if (effects.length) view.dispatch({ effects });
@@ -398,6 +446,8 @@ export class RemoteBinding {
   }
 
   destroy(): void {
+    if (this.imeTimer) clearTimeout(this.imeTimer as ReturnType<typeof setTimeout>);
+    this.imeHeld = false;
     // show held or batched remote text before the view goes, so Obsidian's last save of it carries the engine's text
     if (this.view?.dom.isConnected) this.flush(true);
     this.cancel();
@@ -710,6 +760,10 @@ export function bindingExtensions(b: RemoteBinding): Extension {
       ]),
     ),
     EditorView.domEventHandlers({
+      compositionend() {
+        b.endComposition();
+        return false;
+      },
       beforeinput(e) {
         if (e.inputType === "historyUndo") {
           e.preventDefault();

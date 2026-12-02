@@ -157,7 +157,7 @@ export const authProof = (seed: Uint8Array, roomId: Uint8Array, nonce: Uint8Arra
 
 // ---------- 5.7 ClientOp ----------
 export interface BuiltOp { padded: Uint8Array; nonce: Uint8Array; aad: Uint8Array; ctTag: Uint8Array; tCommit: Uint8Array; sig: Uint8Array; body: Uint8Array; opHash: Uint8Array }
-export interface OpInput { ftype: number; roomId: Uint8Array; keys: EpochKeys; authorSeed: Uint8Array; capId: Uint8Array; parents: Uint8Array[]; opId: Uint8Array; plain: Uint8Array; hedger: Hedger; rand32?: Uint8Array }
+export interface OpInput { ftype: number; roomId: Uint8Array; keys: EpochKeys; authorSeed: Uint8Array; capId: Uint8Array; lastSeq: bigint; chain16: Uint8Array; parents: Uint8Array[]; opId: Uint8Array; plain: Uint8Array; hedger: Hedger; rand32?: Uint8Array }
 export const opPlain = (docId: Uint8Array, kind: number, update: Uint8Array) => cat(docId, u8(kind), update);
 export function checkParents(parents: Uint8Array[]): boolean {
   if (parents.length > 8) return false;
@@ -168,12 +168,12 @@ export function buildOp(o: OpInput): BuiltOp {
   if (!checkParents(o.parents)) throw new CryptoError("ERR_BAD_PARENTS", "parents must be strictly ascending, at most 8");
   const padded = pad(o.plain, opBucket(o.plain.length));
   const nonce = o.hedger.nonce(o.keys.epoch, o.ftype, padded, o.rand32);
-  const aad = W.encodeOpAad(o.ftype, o.roomId, o.keys.epoch, o.opId, o.capId, o.parents);
+  const aad = W.encodeOpAad(o.ftype, o.roomId, o.keys.epoch, o.opId, o.capId, o.lastSeq, o.chain16, o.parents);
   const key = o.ftype === W.FT.OP_COMMENT ? o.keys.K_comment : o.keys.K_op;
   const ctTag = aeadSeal(key, nonce, aad, padded);
   const tCommit = commitTag(o.keys.K_commit, nonce, aad, ctTag.slice(ctTag.length - 16));
   const sig = edSign(o.authorSeed, cat(A("obre1-op-v1"), aad, sha256(cat(ctTag, tCommit))));
-  const body = W.encodeClientOp({ opId: o.opId, capId: o.capId, parents: o.parents, nonce, ctTag, tCommit, sig });
+  const body = W.encodeClientOp({ opId: o.opId, capId: o.capId, lastSeq: o.lastSeq, chain16: o.chain16, parents: o.parents, nonce, ctTag, tCommit, sig });
   return { padded, nonce, aad, ctTag, tCommit, sig, body, opHash: sha256(body) };
 }
 export const commitTag = (kCommit: Uint8Array, nonce: Uint8Array, aad: Uint8Array, tag16: Uint8Array) =>
@@ -182,7 +182,7 @@ export const opSigMsg = (aad: Uint8Array, ctTag: Uint8Array, tCommit: Uint8Array
 /** Verify signature only (relay side and client step 2). */
 export function verifyOpSig(body: Uint8Array, ftype: number, roomId: Uint8Array, epoch: number, authorPub: Uint8Array): W.ClientOpBody {
   const op = W.decodeClientOp(body);
-  const aad = W.encodeOpAad(ftype, roomId, epoch, op.opId, op.capId, op.parents);
+  const aad = W.encodeOpAad(ftype, roomId, epoch, op.opId, op.capId, op.lastSeq, op.chain16, op.parents);
   if (!edVerify(authorPub, opSigMsg(aad, op.ctTag, op.tCommit), op.sig)) throw new CryptoError("ERR_SIG_INVALID", "op signature");
   return op;
 }
@@ -193,7 +193,7 @@ export function openOp(body: Uint8Array, ftype: number, roomId: Uint8Array, keys
 /** The steps after a passed `verifyOpSig` (t_commit, AEAD, unpad), so a caller that checked the sig first does not
  *  verify it twice. */
 export function openOpSigned(op: W.ClientOpBody, ftype: number, roomId: Uint8Array, keys: EpochKeys): { op: W.ClientOpBody; plain: Uint8Array; docId: Uint8Array; kind: number; update: Uint8Array } {
-  const aad = W.encodeOpAad(ftype, roomId, keys.epoch, op.opId, op.capId, op.parents);
+  const aad = W.encodeOpAad(ftype, roomId, keys.epoch, op.opId, op.capId, op.lastSeq, op.chain16, op.parents);
   const t = commitTag(keys.K_commit, op.nonce, aad, op.ctTag.slice(op.ctTag.length - 16));
   if (!ctEq(t, op.tCommit)) throw new CryptoError("ERR_COMMIT_MISMATCH", "t_commit");
   const padded = aeadOpen(ftype === W.FT.OP_COMMENT ? keys.K_comment : keys.K_op, op.nonce, aad, op.ctTag);
@@ -208,8 +208,8 @@ export const chainHash = (prev: Uint8Array, seq: bigint | number, epoch: number,
 /** chainHash with sha256(entry) already known (an own op's opHash from buildOp). */
 export const chainHashOf = (prev: Uint8Array, seq: bigint | number, epoch: number, etype: number, entrySha256: Uint8Array) =>
   sha256(cat(A("obre1-chain-v1"), prev, u64(seq), u32(epoch), u8(etype), entrySha256));
-export function safetyFingerprint(adminPub: Uint8Array, epoch: number, coversChainHash: Uint8Array): string {
-  const h = sha256(cat(A("obre1-fpr-v1"), adminPub, u32(epoch), coversChainHash));
+export function safetyFingerprint(adminPub: Uint8Array, seq: bigint, chainHash: Uint8Array): string {
+  const h = sha256(cat(A("obre1-fpr-v1"), adminPub, u64(seq), chainHash));
   let bits = 0n;
   for (let i = 0; i < 9; i++) bits = (bits << 8n) | BigInt(h[i]);
   bits >>= 72n - 66n;
@@ -322,6 +322,15 @@ export const verifyAttest = (pub: Uint8Array, dispute: boolean, roomId: Uint8Arr
 // ---------- 5.12 attachments (AES-256-GCM via WebCrypto) ----------
 export const CHUNK = 1048576;
 const subtle = (): SubtleCrypto => globalThis.crypto.subtle;
+/** Padme padded length (the Padding Suffices scheme, jedisct1 reference): e = bitlen(L) - 1, s = bitlen(e),
+ *  round up to a multiple of 2^(e - s). Overhead stays under 12 percent, leakage is O(log log M) bits. */
+export const padmeLen = (len: number): number => {
+  if (len <= 0) return 0;
+  const e = 31 - Math.clz32(len);
+  const sb = e === 0 ? 0 : 32 - Math.clz32(e);
+  const mask = (1 << (e - sb)) - 1;
+  return (len + mask) & ~mask;
+};
 const chunkNonce = (i: number) => cat(zeros(4), u64(i));
 const chunkAad = (roomId: Uint8Array, blobId: Uint8Array, i: number, fin: boolean) => cat(A("obre1-blob-v1"), roomId, blobId, u64(i), u8(fin ? 1 : 0));
 export async function encryptBlob(cek: Uint8Array, roomId: Uint8Array, blobId: Uint8Array, pt: Uint8Array): Promise<{ object: Uint8Array; rootHash: Uint8Array; chunkCount: number }> {
@@ -331,7 +340,7 @@ export async function encryptBlob(cek: Uint8Array, roomId: Uint8Array, blobId: U
   for (let i = 0; i < n; i++) {
     const fin = i === n - 1;
     let chunk = pt.slice(i * CHUNK, Math.min(pt.length, (i + 1) * CHUNK));
-    if (fin) { const r = chunk.length; const o = new Uint8Array(Math.ceil((r + 1) / 4096) * 4096); o.set(chunk); o[r] = 0x80; chunk = o; }
+    if (fin) { const r = chunk.length; const o = new Uint8Array(padmeLen(r + 1)); o.set(chunk); o[r] = 0x80; chunk = o; }
     const ct = new Uint8Array(await subtle().encrypt({ name: "AES-GCM", iv: chunkNonce(i) as BufferSource, additionalData: chunkAad(roomId, blobId, i, fin) as BufferSource }, key, chunk as BufferSource));
     parts.push(ct);
   }
@@ -344,7 +353,7 @@ export async function decryptBlob(cek: Uint8Array, roomId: Uint8Array, blobId: U
   const key = await subtle().importKey("raw", cek as BufferSource, "AES-GCM", false, ["decrypt"]);
   const n = Math.ceil(Math.max(m.size, 1) / CHUNK);
   const lastPt = m.size - (n - 1) * CHUNK;
-  const expected = (n - 1) * (CHUNK + 16) + Math.ceil((lastPt + 1) / 4096) * 4096 + 16;
+  const expected = (n - 1) * (CHUNK + 16) + padmeLen(lastPt + 1) + 16;
   if (object.length !== expected) throw new CryptoError("ERR_COMMIT_MISMATCH", "object length");
   const parts: Uint8Array[] = [];
   let off = 0;
@@ -372,9 +381,11 @@ export async function decryptBlob(cek: Uint8Array, roomId: Uint8Array, blobId: U
 export const dedupKey = (kDedup: Uint8Array, pt: Uint8Array) => blake3(pt, kDedup);
 
 // ---------- 5.13 fragment, 5.3 invite ----------
+/** The default share origin, passed by callers that have no configured one. The builder itself holds no
+ *  hidden fallback: every link is built on the origin its caller names. */
 export const SHARE_ORIGIN = "https://mp-share.abhaymettu.com";
-export function makeLinkUrl(roomId: Uint8Array, f: W.FragmentBody): string {
-  return `${SHARE_ORIGIN}/r/${b64u(roomId)}#v1.${b64u(W.encodeFragmentBody(f))}`;
+export function makeLinkUrl(origin: string, roomId: Uint8Array, f: W.FragmentBody): string {
+  return `${origin}/r/${b64u(roomId)}#v1.${b64u(W.encodeFragmentBody(f))}`;
 }
 export function parseInvite(inv: string): { kind: "link" | "member"; body: W.FragmentBody } {
   const hashAt = inv.indexOf("#");
@@ -385,6 +396,30 @@ export function parseInvite(inv: string): { kind: "link" | "member"; body: W.Fra
   throw new CryptoError("ERR_BAD_INVITE", "unknown invite format");
 }
 export const makeInvite = (f: Omit<W.FragmentBody, "linkSeed">) => "i1." + b64u(W.encodeFragmentBody({ ...f, linkSeed: undefined }));
+
+// ---------- B5 single-use edit-link admission ----------
+// The fragment of an edit link carries a random 32-byte admission secret in the kEpoch slot and zeros in the
+// linkSeed slot. The real kEpoch and the link seed (the cap's signing and wrap key, which every later
+// EPOCH_ROTATE wraps to) live in a relay-held box: plaintext `u32 epoch || kEpoch || linkSeed`, sealed under HKDF(secret), stored under a lookup
+// key that is a different HKDF of the same secret. The relay burns the box on first claim and never sees either
+// plaintext; a second claimant finds nothing and the join fails ERR_LINK_SPENT.
+export const linkLookupKey = (secret: Uint8Array) => HKDF(secret, A("obre1-link-lookup-v1"), "obmp").slice(0, 16);
+export function sealLinkBox(secret: Uint8Array, epoch: number, kEpoch: Uint8Array, linkSeed: Uint8Array, random: RandomPort): Uint8Array {
+  const key = HKDF(secret, A("obre1-link-wrap-v1"), "obmp");
+  const nonce = new Uint8Array(24); random.fill(nonce);
+  const ct = aeadSeal(key, nonce, A("obre1-link-box-v1"), cat(u32(epoch), kEpoch, linkSeed));
+  return cat(nonce, ct);
+}
+/** box = nonce 24 || AEAD(u32 epoch || kEpoch 32 || linkSeed 32) + tag 16 */
+export const LINK_BOX_LEN = 24 + 4 + 32 + 32 + 16;
+export function openLinkBox(secret: Uint8Array, box: Uint8Array): { epoch: number; kEpoch: Uint8Array; linkSeed: Uint8Array } {
+  if (box.length !== LINK_BOX_LEN) throw new CryptoError("ERR_LINK_SPENT", "box length");
+  const key = HKDF(secret, A("obre1-link-wrap-v1"), "obmp");
+  let pt: Uint8Array;
+  try { pt = aeadOpen(key, box.slice(0, 24), A("obre1-link-box-v1"), box.slice(24)); }
+  catch { throw new CryptoError("ERR_LINK_SPENT", "box does not open under this secret"); }
+  return { epoch: new DataView(pt.buffer, pt.byteOffset).getUint32(0), kEpoch: pt.slice(4, 36), linkSeed: pt.slice(36, 68) };
+}
 
 // ---------- 5.14 peer ids and stamps ----------
 export type FrontierIds = Array<[bigint, number]>;

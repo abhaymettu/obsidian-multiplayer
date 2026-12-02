@@ -1,6 +1,6 @@
 // AKILL-04 core half (UNIFIED-SPEC 6.3): peer bound, AINV-05 counters, WASM ceiling. The agent half (governor stop of
 // agent-peer, temp files, echo, lease) is tests/kill-suite/agent (BUILD-4). Mutants in akill-mutants.test.ts.
-import "../../../packages/core/src/worker/wasm-probe.js";   // before Loro loads: reads its memory.buffer
+import "../harness/wasm-probe-node.js";   // before Loro loads: reads its memory.buffer
 import { describe, expect, it } from "vitest";
 import { peerBound, swarmLoop } from "./arms/akill-04.js";
 

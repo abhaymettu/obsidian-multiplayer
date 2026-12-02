@@ -38,8 +38,8 @@ const [ts0, ts1, ts2] = V.literals.relay_chosen.server_ts_ms.map(BigInt);
 const reqIds: number[] = V.literals.client_chosen.request_ids;
 
 // Build everything in generator order (the hedged-nonce counter is order dependent).
-const op1 = C.buildOp({ ftype: W.FT.OP_DELTA, roomId, keys: k0, authorSeed: bobSeed, capId: bobCapId, parents: [], opId: fixed("op_id.1").slice(0, 16), plain: C.opPlain(docId, 1, A(V.literals.loro_update_1)), hedger, rand32: fixed("rand.op1") });
-const op2 = C.buildOp({ ftype: W.FT.OP_DELTA, roomId, keys: k0, authorSeed: bobSeed, capId: bobCapId, parents: [op1.opHash], opId: fixed("op_id.2").slice(0, 16), plain: C.opPlain(docId, 1, A(V.literals.loro_update_2)), hedger, rand32: fixed("rand.op2") });
+const op1 = C.buildOp({ ftype: W.FT.OP_DELTA, roomId, keys: k0, authorSeed: bobSeed, capId: bobCapId, lastSeq: 0n, chain16: zeros(16), parents: [], opId: fixed("op_id.1").slice(0, 16), plain: C.opPlain(docId, 1, A(V.literals.loro_update_1)), hedger, rand32: fixed("rand.op1") });
+const op2 = C.buildOp({ ftype: W.FT.OP_DELTA, roomId, keys: k0, authorSeed: bobSeed, capId: bobCapId, lastSeq: 0n, chain16: zeros(16), parents: [op1.opHash], opId: fixed("op_id.2").slice(0, 16), plain: C.opPlain(docId, 1, A(V.literals.loro_update_2)), hedger, rand32: fixed("rand.op2") });
 const c1 = C.chainHash(zero32, 1n, 0, 0x10, op1.body);
 const c2 = C.chainHash(c1, 2n, 0, 0x10, op2.body);
 const E = V.literals.ephemeral;
@@ -250,7 +250,7 @@ describe("vectors: attachment, fragment, peer ids, stamp, room create, http", ()
     const X = V.fragment; const F = V.literals.fragment;
     const body = W.encodeFragmentBody({ role: F.role, epoch: F.epoch, kEpoch: K_epoch1, linkSeed, adminPub, certs: [linkCert] });
     expect(body.length).toBe(X.bytes_len);
-    const url = C.makeLinkUrl(roomId, { role: F.role, epoch: F.epoch, kEpoch: K_epoch1, linkSeed, adminPub, certs: [linkCert] });
+    const url = C.makeLinkUrl(C.SHARE_ORIGIN, roomId, { role: F.role, epoch: F.epoch, kEpoch: K_epoch1, linkSeed, adminPub, certs: [linkCert] });
     expect(url).toBe(X.url); expect(url.split("#")[1]).toBe(X.fragment);
     const p = C.parseInvite(X.url);
     expect(p.kind).toBe("link"); expect(p.body.kEpoch).toEqual(K_epoch1); expect(p.body.linkSeed).toEqual(linkSeed);
@@ -362,7 +362,7 @@ describe("vectors: negative cases (client side)", () => {
     // A relay holding a second key builds a ciphertext with t_commit under a key the client lacks, re-signed by Bob.
     const evil = C.epochKeys(fixed("evil-epoch-key"), roomId, 0);
     const h2 = new C.Hedger(C.nonceKey(dns, roomId), rng, 99);
-    const o = C.buildOp({ ftype: 0x10, roomId, keys: { ...k0, K_op: evil.K_op, K_commit: evil.K_commit }, authorSeed: bobSeed, capId: bobCapId, parents: [], opId: fixed("op_id.1").slice(0, 16), plain: C.opPlain(docId, 1, A("x")), hedger: h2, rand32: zero32 });
+    const o = C.buildOp({ ftype: 0x10, roomId, keys: { ...k0, K_op: evil.K_op, K_commit: evil.K_commit }, authorSeed: bobSeed, capId: bobCapId, lastSeq: 0n, chain16: zeros(16), parents: [], opId: fixed("op_id.1").slice(0, 16), plain: C.opPlain(docId, 1, A("x")), hedger: h2, rand32: zero32 });
     expect(() => C.openOp(o.body, 0x10, roomId, k0, bobPub)).toThrow(/ERR_COMMIT_MISMATCH/);
   });
   it("NEG-02: READ cap op is relay-side (covered by kill-suite mem relay); client re-check rejects a READ author", () => {

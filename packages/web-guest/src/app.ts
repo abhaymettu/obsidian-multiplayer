@@ -11,10 +11,9 @@ import { createEngine } from "../../plugin/src/engine-factory";
 import { RemoteBinding, bindingExtensions } from "../../plugin/src/shared/binding";
 import { type InviteInfo, parseInvite } from "../../plugin/src/shared/invite";
 import { browserClock, cryptoRandom, fetchTransport, memoryKeyPort, memoryStorePort, wsBase } from "../../plugin/src/shared/net";
-import { type PeerView, badgeEl, initialsOf, peerIndex, settleAgentShapes, shapeSvg } from "../../plugin/src/shared/presence";
+import { type PeerView, badgeEl, initialsOf, peerIndex, hashIndex, settleAgentShapes, shapeSvg, trustPresence } from "../../plugin/src/shared/presence";
 import { bidiPills } from "../../plugin/src/shared/bidi-cm";
 import { spellBidi, uriVerdict } from "../../plugin/src/shared/shield";
-import { type AgentRowModel, ROLE_LABEL, rowModels, trustPresence } from "../../plugin/src/agents";
 import type { PolicyView } from "@obsidian-mp/core";
 
 const STATUS: Record<ShareHandle["state"], string> = { live: "Live", "catching-up": "Catching up", offline: "Offline", detached: "Paused" };
@@ -97,7 +96,7 @@ export function startGuest(root: HTMLElement, fragment: string): void {
   // keys stay in this closure; the address bar was scrubbed by boot.js
   const invite = `${location.origin}${location.pathname}#${fragment}`;
   const canEdit = info.role >= 3;
-  let store = memoryStorePort();
+  const store = memoryStorePort();
 
   root.replaceChildren();
   const app = el("div", "g-app");
@@ -155,12 +154,19 @@ export function startGuest(root: HTMLElement, fragment: string): void {
   let files: string[] = [];
   let joining: Promise<void> | null = null;
 
-  const agentRows = (): AgentRowModel[] => {
-    if (!policy) return [];
+  const agentRows = () => {
+    const pol = policy;
+    if (!pol) return [];
     const names = new Map<string, string>();
     for (const p of peers) if (!p.agent && p.name) names.set(p.capIdB64u, p.name);
-    const activity = new Map(peers.filter((p) => p.agent).map((p) => [p.capIdB64u, { online: true, path: p.path }]));
-    return rowModels({ policy, handleRole: 1, minted: new Set(), readOnlyKeys: new Set(), ownCaps: new Set(), names, activity, now: Date.now() });
+    return pol.agents.filter((a) => a.effective.state !== "removed").map((a) => ({
+      capIdB64u: a.capIdB64u,
+      name: a.name,
+      shape: hashIndex(a.capIdB64u),
+      sponsorName: names.get(a.sponsorCapB64u) ?? "member",
+      mode: a.effective.mode,
+      sub: a.effective.state === "paused" || pol.all_agents === "paused" ? "Paused" : peers.some((p) => p.capIdB64u === a.capIdB64u) ? "Here now" : "Offline",
+    }));
   };
   const glyph = (shape: number) => {
     const g = el("span", `obmp-agent-glyph obmp-c${shape}`);
@@ -187,7 +193,7 @@ export function startGuest(root: HTMLElement, fragment: string): void {
       const meta = el("div", "g-row-meta");
       const line = el("div", "g-row-name");
       line.append(el("span", "obmp-ai-tag", "AI"), el("span", "", spellBidi(r.name)), el("span", "g-via", ` · via ${spellBidi(r.sponsorName)}`));
-      meta.append(line, el("div", "g-row-sub", `${ROLE_LABEL[r.mode]} · ${r.sub}`));
+      meta.append(line, el("div", "g-row-sub", `${r.mode} · ${r.sub}`));
       row.appendChild(meta);
       pop.appendChild(row);
     }
@@ -251,7 +257,7 @@ export function startGuest(root: HTMLElement, fragment: string): void {
       if (next.join("\n") !== files.join("\n")) {
         files = next;
         renderFiles();
-        if (!current && files.length) void open(reopen && files.includes(reopen) ? reopen : pickFirst(files));
+        if (!current && files.length) void open(pickFirst(files));
       }
     } else if (ev.type === "presence" && ev.roomIdB64u === handle?.roomIdB64u) {
       raw = ev.peers;
@@ -280,15 +286,10 @@ export function startGuest(root: HTMLElement, fragment: string): void {
       deviceName: name || "Guest",
       initials: name ? initialsOf(name) : undefined,
     });
-    e.on("status", onEvent);
-    e.on("presence", onEvent);
-    e.on("alert", onEvent);
-    e.on("policy", onEvent);
-    e.on("op", onEvent);
+    for (const t of ["status", "presence", "alert", "policy", "op"] as const) e.on(t, onEvent);
     return e;
   };
 
-  let reopen: string | null = null;
   const connect = async (name: string) => {
     engine = await makeEngine(name);
     handle = (await engine.mountShare(invite, "")) as ShareHandle;
@@ -412,24 +413,11 @@ export function startGuest(root: HTMLElement, fragment: string): void {
 
   const join = async (name: string) => {
     myName = name;
-    const path = current?.path ?? null;
-    // The engine announces deviceName in presence; start a fresh one under the chosen name.
-    const old = engine;
-    if (current) {
-      current.binding.destroy();
-      current.view.destroy();
-      current = null;
-    }
-    await old?.dispose();
-    // a fresh in-memory store: the old one holds the first engine's high-water mark but no doc state,
-    // so a resume from it would skip the entries the new engine needs
-    store = memoryStorePort();
-    reopen = path;
+    // Same engine, new presence name: an edit link is single-use (B5), so a fresh engine could not mount it again.
+    engine?.setName?.(name, initialsOf(name));
     joined = true;
-    await connect(myName);
-    // Bind only once the new engine lists the file: a WRITE bind before the index syncs would make a
-    // fresh doc for the path instead of the shared one. Until then the status handler opens it.
-    if (path && files.includes(path)) await open(path);
+    // rebind the open note writable (the READ-until-named view was readOnly)
+    if (current) await open(current.path);
   };
 
   if (new URLSearchParams(location.search).has("obmp-test")) {

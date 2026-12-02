@@ -7,11 +7,14 @@ const H128 = h128;
 const eq = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
 type Ev = { kind: "create" | "modify" | "delete" | "rename"; path: string; oldPath?: string };
 
-export interface VfsOptions { caseInsensitive?: boolean; illegalChars?: RegExp; now?: () => number }
+/** caseRenameRefused: a rename between two spellings of one slot throws "destination exists", as Obsidian's
+ *  Vault.rename does on a case-insensitive volume (Android, macOS, Windows). */
+export interface VfsOptions { caseInsensitive?: boolean; illegalChars?: RegExp; now?: () => number; caseRenameRefused?: boolean }
 
 export class VirtualFS implements DiskPort {
   readonly caseInsensitive: boolean;
   readonly illegalChars: RegExp;
+  readonly caseRenameRefused: boolean;
   files = new Map<string, { path: string; bytes: Uint8Array; mtimeNs: bigint }>();
   trashed: Array<{ path: string; bytes: Uint8Array }> = [];
   listeners = new Set<(ev: Ev) => void>();
@@ -24,6 +27,7 @@ export class VirtualFS implements DiskPort {
   constructor(o: VfsOptions = {}) {
     this.caseInsensitive = o.caseInsensitive ?? false;
     this.illegalChars = o.illegalChars ?? /[\u0000]/;
+    this.caseRenameRefused = o.caseRenameRefused ?? false;
     this.now = o.now ?? (() => 0);
   }
   key(path: string) { const n = path.normalize("NFC"); return this.caseInsensitive ? n.toLowerCase() : path; }
@@ -32,9 +36,12 @@ export class VirtualFS implements DiskPort {
     const name = path.slice(path.lastIndexOf("/") + 1);
     if (this.illegalChars.test(name)) throw new Error(`illegal file name: ${path}`);
   }
+  /** folders: every parent of a written file; they stay when their files go, until removeDir */
+  dirs = new Set<string>();
   private put(path: string, bytes: Uint8Array): "create" | "modify" {
     this.check(path);
     const k = this.key(path); const had = this.files.get(k);
+    for (let i = k.indexOf("/"); i > 0; i = k.indexOf("/", i + 1)) this.dirs.add(k.slice(0, i));
     this.files.set(k, { path: had ? had.path : path, bytes: bytes.slice(), mtimeNs: ++this.tick });
     return had ? "modify" : "create";
   }
@@ -47,6 +54,9 @@ export class VirtualFS implements DiskPort {
     return out.sort((a, b) => (a.path < b.path ? -1 : 1));
   }
   async read(path: string) { return this.files.get(this.key(path))?.bytes.slice() ?? null; }
+  async exists(path: string) { const k = this.key(path.replace(/\/+$/, "")); return this.files.has(k) || this.dirs.has(k); }
+  /** the folder and everything under it are gone (moved away, unmounted), offline: no watch events */
+  removeDir(path: string) { const k = this.key(path.replace(/\/+$/, "")); for (const f of [...this.files.keys()]) if (f.startsWith(k + "/")) this.files.delete(f); for (const d of [...this.dirs]) if (d === k || d.startsWith(k + "/")) this.dirs.delete(d); }
   async process(path: string, expectH128: Uint8Array | null, next: Uint8Array): Promise<"written" | "moved"> {
     this.stats.process++;
     const cur = this.files.get(this.key(path));
@@ -65,7 +75,7 @@ export class VirtualFS implements DiskPort {
   async rename(from: string, to: string) {
     const f = this.files.get(this.key(from)); if (!f) throw new Error(`rename: no such file ${from}`);
     this.check(to);
-    if (this.files.has(this.key(to)) && this.key(to) !== this.key(from)) throw new Error(`rename: destination exists ${to}`);
+    if (this.files.has(this.key(to)) && (this.key(to) !== this.key(from) || (this.caseRenameRefused && to !== from))) throw new Error(`rename: destination exists ${to}`);
     this.files.delete(this.key(from));
     this.files.set(this.key(to), { path: to, bytes: f.bytes, mtimeNs: ++this.tick });
     this.stats.rename++; this.log.push({ op: "rename", path: `${from} -> ${to}`, t: this.now() });

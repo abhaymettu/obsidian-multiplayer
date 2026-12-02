@@ -7,3 +7,5 @@ export const Platform = { isMacOS: false, isWin: false, isIosApp: false, isMobil
 export const normalizePath = (p: string): string => p.replace(/[\\/]+/g, "/").replace(/^\/|\/$/g, "");
 export const requestUrl = async (): Promise<never> => { throw new Error("no network in tests"); };
 export type App = unknown;
+export const editorInfoField = {};
+export const editorLivePreviewField = {};

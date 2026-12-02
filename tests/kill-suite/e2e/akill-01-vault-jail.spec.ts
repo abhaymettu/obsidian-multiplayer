@@ -1,5 +1,5 @@
 // AKILL-01 e2e half (UNIFIED-SPEC 6.3): Alice shares the folder Team from a real Obsidian vault and mints agent
-// keys through the plugin (ctrl.addAgent). A rogue Editor agent renames share nodes onto hostile tree names
+// keys through the share handle (makeAgentKey). A rogue Editor agent renames share nodes onto hostile tree names
 // (`../Private/Secrets.md`, `/etc/x`, NUL, case variants of AGENTS.md), writes AGENTS.md and SKILL.md, creates
 // `.obsidian/plugins/x/main.js` and renames a note onto SKILL.md. A Read-only agent and a Propose agent send direct
 // edits; an Editor agent is paused, resumed and revoked from the plugin. Pass, read from Alice's vault on disk:
@@ -70,7 +70,7 @@ async function mint(page: Page, room: string, name: string, mode: "editor" | "pr
   return page.evaluate(
     async ({ r, n, m }) => {
       const ctrl = (window as any).app.plugins.plugins["multiplayer"].ctrl;
-      const { key } = await ctrl.addAgent(r, { name: n, mode: m, expiry: "24h", runsOn: "Elsewhere", client: "Folder" });
+      const { key } = await (async (c, r, n, m) => ({ key: await c.handle(r).makeAgentKey({ name: n, slug: String(n).toLowerCase().replace(/[^a-z0-9]+/g, "-"), role: m === "read" ? 1 : 3, expiresInS: 86400, mode: m }) }))(ctrl, r, n, m);
       return { key: key.key as string, cap: key.capIdB64u as string };
     },
     { r: room, n: name, m: mode },
@@ -127,7 +127,9 @@ test("@obsidian AKILL-01 e2e: hostile tree names, protected files and agent mode
   const readerKey = await mint(page, room, "Reader", "read");
   const proposerKey = await mint(page, room, "Proposer", "propose");
   const editorKey = await mint(page, room, "Editor", "editor");
-  step("4 agent keys minted through ctrl.addAgent");
+  // its own key: an editor key is a single-use link (B5), so a second replica of editorKey cannot mount
+  const twinKey = await mint(page, room, "Editor twin", "editor");
+  step("4 agent keys minted through the share handle (makeAgentKey)");
 
   const peers: NodePeer[] = [];
   const browser = await chromium.launch();
@@ -233,21 +235,22 @@ test("@obsidian AKILL-01 e2e: hostile tree names, protected files and agent mode
     });
     step(`ADMIN edit reached the agent in ${Date.now() - t0} ms`);
 
-    // pause, resume, revoke from the plugin (owner layer)
-    await page.evaluate(({ r, c }) => (window as any).app.plugins.plugins["multiplayer"].ctrl.setAgentPaused(r, c, true, true), { r: room, c: editorKey.cap });
+    // pause, resume, revoke through the plugin's share handle (owner layer); the plugin carries no agent UI
+    await page.evaluate(({ r, c }) => (window as any).app.plugins.plugins["multiplayer"].ctrl.handle(r).setPolicy({ agent: c, owner: { state: "paused" } }), { r: room, c: editorKey.cap });
+    await page.evaluate(({ r, c }) => (window as any).app.plugins.plugins["multiplayer"].ctrl.handle(r).setPolicy({ agent: c, owner: { state: "paused" } }), { r: room, c: twinKey.cap });
     await editor.peer.waitFor(() => (editor.h as any).policy().agents.some((x: any) => x.capIdB64u === editorKey.cap && x.effective.state === "paused"), 10_000, "agent sees pause");
-    // the write while paused comes from a second replica of the same key: a refused op stays in its sender's
+    // the write while paused comes from a second paused Editor: a refused op stays in its sender's
     // replica and every later op there depends on it (core note), so the honest replica stays clean for resume
-    const twin = await agentPeer(relay, editorKey.key, "Editor twin");
+    const twin = await agentPeer(relay, twinKey.key, "Editor twin");
     peers.push(twin.peer);
     await edit(twin.h as never, "Burst.md", (t) => t + "while paused\n");
     await page.waitForTimeout(3_000);
     const paused = text(vault, "Team/Burst.md");
-    await page.evaluate(({ r, c }) => (window as any).app.plugins.plugins["multiplayer"].ctrl.setAgentPaused(r, c, false, true), { r: room, c: editorKey.cap });
+    await page.evaluate(({ r, c }) => (window as any).app.plugins.plugins["multiplayer"].ctrl.handle(r).setPolicy({ agent: c, owner: { state: "live" } }), { r: room, c: editorKey.cap });
     await editor.peer.waitFor(() => (editor.h as any).policy().agents.some((x: any) => x.capIdB64u === editorKey.cap && x.effective.state === "live"), 10_000, "agent sees resume");
     await edit(editor.h as never, "Burst.md", (t) => t + "resumed\n");
     await waitUntil(() => (text(vault, "Team/Burst.md") ?? "").includes("resumed"), 15_000, "resumed edit lands");
-    await page.evaluate(({ r, c }) => (window as any).app.plugins.plugins["multiplayer"].ctrl.revokeAgent(r, c, true), { r: room, c: editorKey.cap });
+    await page.evaluate(({ r, c }) => (async (h, cap) => h.revokeMany([Uint8Array.from(atob(cap.replace(/-/g, "+").replace(/_/g, "/")), (ch) => ch.charCodeAt(0))]))((window as any).app.plugins.plugins["multiplayer"].ctrl.handle(r), c), { r: room, c: editorKey.cap });
     await page.waitForTimeout(500);
     const revokeErr = await edit(editor.h as never, "Burst.md", (t) => t + "after revoke\n");
     await page.waitForTimeout(3_000);

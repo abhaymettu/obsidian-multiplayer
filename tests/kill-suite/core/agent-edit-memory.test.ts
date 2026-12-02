@@ -7,6 +7,7 @@
 // Red at fb80344 code, this shape: warm 20.8 -> 64.4 MiB, grew 43.6 MiB, 231 s. Green at 11efa86: grew 15.6 MiB,
 // end 20.6 MiB, 50 s. 3x length (MEM_N=600, 1,800 edits) green: +15.5, +15.0, +7.8 MiB per 600 edits (decelerating).
 // The wasm probe must load before Loro does: imported first.
+import "../harness/wasm-probe-node.js";
 import { wasmMemoryBytes } from "../../../packages/core/src/worker/wasm-probe.js";
 import { describe, expect, it } from "vitest";
 import { agentWorld, type Actor } from "./akill-world.js";

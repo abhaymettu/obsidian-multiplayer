@@ -15,7 +15,7 @@ import { mountNative, mountObre } from "../mount.js";
 import { parseInvite } from "../../../core/src/crypto/obre1.js";
 
 export interface CliIO { stdout: (s: string) => void; stderr: (s: string) => void; stdin: () => Promise<string>; stdinStream?: NodeJS.ReadableStream; env: NodeJS.ProcessEnv; cwd: string }
-export interface CliHooks { mutant?: Mutants; backendFor?: (alias: string, key: string, o?: { dir?: string; relay?: string; slug?: string }) => Promise<SyncBackend>; onSocket?: () => void; installStdio?: boolean }
+export interface CliHooks { mutant?: Mutants; backendFor?: (alias: string, key: string, o?: { dir?: string; relay?: string; slug?: string; onKey?: (k: string) => void }) => Promise<SyncBackend>; onSocket?: () => void; installStdio?: boolean }
 
 const BOOL = new Set(["json", "recursive", "regex", "ignore-case", "if-unchanged", "create-only", "stdin", "once", "from-env", "daemon", "steer-unverified", "all", "i", "online"]);
 interface Args { _: string[]; f: Record<string, string | true> }
@@ -39,6 +39,7 @@ function parseArgs(argv: string[]): Args {
 export async function main(argv: string[], io: CliIO, hooks: CliHooks = {}): Promise<number> {
   const mutant = hooks.mutant ?? {};
   const redactor = new Redactor(mutant);
+  const onKey = (k: string) => redactor.registerKey(k);   // B5: the opened key carries the link seed
   const json = argv.includes("--json");
   const fail = (e: unknown): number => {
     const a = asAgentError(e);
@@ -69,7 +70,7 @@ export async function main(argv: string[], io: CliIO, hooks: CliHooks = {}): Pro
       redactor.registerKey(key);
       if (!hooks.backendFor) throw err("OFFLINE", "the relay backend is not wired in this build; use --vault for a plain vault folder");
       hooks.onSocket?.();
-      return { s: new AgentSession(await hooks.backendFor(m[1], key, { relay: relayOf(), slug }), { mutant }), rel: m[2] };
+      return { s: new AgentSession(await hooks.backendFor(m[1], key, { relay: relayOf(), slug, onKey }), { mutant }), rel: m[2] };
     };
     const content = async (): Promise<string> => {
       if (typeof args.f.file === "string") return fs.readFileSync(path.resolve(io.cwd, args.f.file), "utf8");
@@ -134,7 +135,7 @@ export async function main(argv: string[], io: CliIO, hooks: CliHooks = {}): Pro
         redactor.registerKey(key);
         if (!hooks.backendFor) throw err("OFFLINE", "the relay backend is not wired in this build; use mount-native <vault_dir> for a plain vault folder");
         hooks.onSocket?.();
-        const b = await hooks.backendFor(alias, key, { dir: path.resolve(io.cwd, dir), relay: relayOf(), slug });
+        const b = await hooks.backendFor(alias, key, { dir: path.resolve(io.cwd, dir), relay: relayOf(), slug, onKey });
         return await mountObre(b, { once: args.f.once === true, emit: (ev) => out(eventJson(ev)), dir: path.resolve(io.cwd, dir) });
       }
       case "mcp": {
@@ -147,7 +148,7 @@ export async function main(argv: string[], io: CliIO, hooks: CliHooks = {}): Pro
           redactor.registerKey(key);
           if (!hooks.backendFor) throw err("OFFLINE", "the relay backend is not wired in this build; use --vault for a plain vault folder");
           hooks.onSocket?.();
-          sessions.set("share", new AgentSession(await hooks.backendFor("share", key, { relay: relayOf(), slug }), { mutant }));
+          sessions.set("share", new AgentSession(await hooks.backendFor("share", key, { relay: relayOf(), slug, onKey }), { mutant }));
         }
         if (!sessions.size) throw err("USAGE", "mcp <alias> [...] or mcp --vault <dir>");
         for (const s of sessions.values()) s.start();

@@ -59,7 +59,7 @@ test("@obsidian Live Preview: a proposal's gutter mark shows on a note with prop
     }, PL);
     await page.waitForFunction(([r, id]) => (window as any).app.plugins.plugins[id].ctrl.roomState(r) === "live", [room, PL] as const, { timeout: 30_000 });
     const key: string = await page.evaluate(
-      async ([r, id]) => (await (window as any).app.plugins.plugins[id].ctrl.addAgent(r, { name: "Codex", mode: "propose", expiry: "24h", runsOn: "Elsewhere", client: "Codex" })).key.key as string,
+      async ([r, id]) => (await (async (c, r, n, m) => ({ key: await c.handle(r).makeAgentKey({ name: n, slug: String(n).toLowerCase().replace(/[^a-z0-9]+/g, "-"), role: m === "read" ? 1 : 3, expiresInS: 86400, mode: m }) }))((window as any).app.plugins.plugins[id].ctrl, r, "Codex", "propose")).key.key as string,
       [room, PL] as const,
     );
     const agent = new NodePeer({ name: "codex", relay: relay.wsUrl, agent: "Codex" });

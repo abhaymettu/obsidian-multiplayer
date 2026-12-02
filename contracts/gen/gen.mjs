@@ -88,13 +88,16 @@ const loroUpdate = A('loro-update-placeholder:insert "hello" at 0'); // opaque s
 const buildOp = ({ ftype, epoch, keys, authorSeed, capId, parents, rand32, opId, plain }) => {
   const padded = pad(plain, opBucket(plain.length));
   const nonce = hedgedNonce(rand32, epoch, ftype, padded);
-  const aad = cat(u8(1), u8(ftype), room_id, u32(epoch), opId, capId, u8(parents.length), ...parents);
+  // chain binding (5.8 b): the author's head (last_seq u64, chain16) rides inside the signed header.
+  // both vector ops are signed before any entry is acked, so the attested head is seq 0, hash zero.
+  const lastSeq = 0n, chain16 = new Uint8Array(16);
+  const aad = cat(u8(2), u8(ftype), room_id, u32(epoch), opId, capId, u64(lastSeq), chain16, u8(parents.length), ...parents);
   const key = ftype === 0x11 ? keys.K_comment : keys.K_op;
   const ctTag = xchacha20poly1305(key, nonce, aad).encrypt(padded);
   const tag = ctTag.slice(ctTag.length - 16);
   const tCommit = H(keys.K_commit, A('obre1-ctx-v1'), nonce, u32(aad.length), aad, tag);
   const sig = ed25519.sign(cat(A('obre1-op-v1'), aad, sha256(cat(ctTag, tCommit))), authorSeed);
-  const body = cat(opId, capId, u8(parents.length), ...parents, nonce, u32(ctTag.length), ctTag, tCommit, sig);
+  const body = cat(opId, capId, u64(lastSeq), chain16, u8(parents.length), ...parents, nonce, u32(ctTag.length), ctTag, tCommit, sig);
   return { padded, nonce, aad, ctTag, tCommit, sig, body, op_hash: sha256(body) };
 };
 const op1 = buildOp({ ftype: 0x10, epoch: 0, keys: k0, authorSeed: bobSeed, capId: bobCapId, parents: [], rand32: fixed('rand.op1'), opId: fixed('op_id.1').slice(0, 16), plain: opPlain(docId, 1, loroUpdate) });
@@ -161,7 +164,8 @@ const disputeBody = cat(ckptId, keyedDigest, bobCapId, disputeSig);
 // ---- 5.12 attachment chunk (AES-256-GCM), 5000-byte file in one chunk
 const CEK = fixed('attach.cek'); const attBlobId = fixed('attach.blob_id').slice(0, 16);
 const attPlain = new Uint8Array(5000).map((_, i) => i & 0xff);
-const attPadded = (() => { const o = new Uint8Array(Math.ceil((attPlain.length + 1) / 4096) * 4096); o.set(attPlain); o[attPlain.length] = 0x80; return o; })();
+const padmeLen = (len) => { if (len <= 0) return 0; const e = 31 - Math.clz32(len); const sb = e === 0 ? 0 : 32 - Math.clz32(e); const mask = (1 << (e - sb)) - 1; return (len + mask) & ~mask; };
+const attPadded = (() => { const o = new Uint8Array(padmeLen(attPlain.length + 1)); o.set(attPlain); o[attPlain.length] = 0x80; return o; })();
 const attNonce = cat(new Uint8Array(4), u64(0));
 const attAad = cat(A('obre1-blob-v1'), room_id, attBlobId, u64(0), u8(1));
 const attCt = gcm(CEK, attNonce, attAad).encrypt(attPadded);
@@ -265,7 +269,7 @@ const neg11Sig = cat(nonCanonR, bigToLe((neg11K * ed25519.utils.getExtendedPubli
 const opSigMsg = cat(A('obre1-op-v1'), op1.aad, sha256(cat(op1.ctTag, op1.tCommit)));
 const negBytes = {
   'NEG-01a_frame': hex(flip(op1Frame, op1Frame.length - 64 - 1)),
-  'NEG-01b_frame': hex(flip(op1Frame, 16 + 33)),
+  'NEG-01b_frame': hex(flip(op1Frame, 16 + 57)),   // nonce byte 0: body offset opId16+capId16+lastSeq8+chain16+nParents1, parents empty
   'NEG-07_chain': hex(malChain),
   'NEG-09': { pub: hex(identityEnc), sig: hex(cat(identityEnc, new Uint8Array(32))), msg: hex(opSigMsg) },
   'NEG-10': { pub: hex(bobPub), sig: hex(sPlusL), msg: hex(opSigMsg) },

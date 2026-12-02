@@ -6,11 +6,11 @@
 // external process on the Mac rewrites the file in one multi-hunk write (deletes "(x)" in all three links, replaces
 // U+1F6A7 by U+1F500); Bob and the iPhone move different nodes of Diagram.canvas.
 // Pass: plugin writes <= 2 x intentional edits; once inputs stop, disk and relay activity ends within 1,000 ms of
-// the last convergent write and stays 0; both Alice devices enter dual-channel mode within one sync cycle; all three
+// the last convergent write and stays 0; both Alice devices enter dual-channel mode (P0-5: from Sync's settings); all three
 // disks equal after LF normalization, 0 U+FFFD, the links and the emojis as the ground truth says, every insertion
 // exactly once, and the canvas keeps both moves.
 import { describe, expect, it } from "vitest";
-import { makeWorld, MemEditor, ObsidianSyncSim, SeededRng, type Device } from "../harness/index.js";
+import { makeWorld, MemEditor, ObsidianSyncSim, SeededRng, diskOf, type Device } from "../harness/index.js";
 import type { BoundDoc } from "@obsidian-mp/core";
 
 const CR = "\r\n";
@@ -47,13 +47,14 @@ describe("KILL-01 dual writer: Obsidian Sync + CRDT, multi-hunk surrogate rewrit
     const tSync = w.clock.now();
     await sync.start();
 
-    // ---- dual-channel mode within one sync cycle (each canary crosses once) ----
-    const dualAt = (d: Device) => d.peer.events.find((e) => e.type === "alert" && (e as { alert: { code: string } }).alert.code === "DUAL_CHANNEL");
-    let tDual = -1;
-    for (let t = 0; t < 5000; t += 50) { await w.clock.advance(50); if (dualAt(mac) && dualAt(phone)) { tDual = w.clock.now() - tSync; break; } }
-    expect(tDual).toBeGreaterThanOrEqual(0);
-    expect(tDual).toBeLessThanOrEqual(2 * 600 + 2000);       // canary upload + download, then one watcher batch (6.4)
-    expect(dualAt(bob)).toBeUndefined();
+    // ---- dual-channel mode at once (P0-5): the plugin reads Sync's settings on both Alice devices (syncCovers) ----
+    // Sync skips dot-files, so no canary crosses; setDual is what the plugin calls when Sync covers the folder
+    for (const d of [mac, phone]) await (d.share as unknown as { setDual(on: boolean): Promise<void> }).setDual(true);
+    await w.clock.advance(50);
+    const tDual = w.clock.now() - tSync;
+    expect(diskOf(mac.share).dual && diskOf(phone.share).dual).toBe(true);
+    expect(tDual).toBeLessThanOrEqual(2 * 600 + 2000);
+    expect(diskOf(bob.share).dual).toBe(false);
 
     // ---- faults ----
     const ed = new MemEditor(new Uint8Array(16));

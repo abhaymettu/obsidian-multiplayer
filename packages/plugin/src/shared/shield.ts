@@ -82,7 +82,7 @@ export function uriAllowed(raw: string): boolean {
 export function isExternalUrl(raw: string): boolean {
   const s = raw.trim();
   if (!s) return false;
-  if (/^(data|blob|app|capacitor):/i.test(s)) return false; // inline or device-local, no request leaves
+  if (/^(data|blob|app|capacitor|about):/i.test(s)) return false; // inline or device-local, no request leaves
   if (s.startsWith("//")) return true;
   return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s);
 }
@@ -111,7 +111,9 @@ export function neutralize(el: Element): boolean {
       const ext = a === "srcset" ? v.split(",").some((p) => isExternalUrl(p.trim().split(/\s+/)[0] ?? "")) : isExternalUrl(v);
       if (!ext) continue;
       el.setAttribute(`data-obmp-${a.replace(":", "-")}`, v);
-      el.removeAttribute(a);
+      // Electron's <webview> puts a removed src back, so point it somewhere harmless instead
+      if (a === "src" && el.tagName === "WEBVIEW") el.setAttribute("src", "about:blank");
+      else el.removeAttribute(a);
       held = true;
     }
   }
@@ -192,51 +194,4 @@ export function shieldChip(doc: Document, onLoad: () => void): HTMLElement {
   });
   chip.appendChild(b);
   return chip;
-}
-
-/** CSV cells (RFC 4180 quoting: commas and newlines inside quotes stay in the cell, "" is a quote). */
-export function csvCells(csv: string): string[] {
-  const out: string[] = [];
-  let cell = "";
-  let q = false;
-  for (let i = 0; i < csv.length; i++) {
-    const ch = csv[i]!;
-    if (q) {
-      if (ch === '"' && csv[i + 1] === '"') { cell += '"'; i++; }
-      else if (ch === '"') q = false;
-      else cell += ch;
-    } else if (ch === '"' && cell === "") q = true;
-    else if (ch === ",") { out.push(cell); cell = ""; }
-    else if (ch === "\n" || ch === "\r") {
-      if (ch === "\r" && csv[i + 1] === "\n") i++;
-      out.push(cell);
-      cell = "";
-    } else cell += ch;
-  }
-  if (cell !== "") out.push(cell);
-  return out;
-}
-const NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
-/** a cell a spreadsheet would run as a formula (3.3, OWASP CSV injection): leads with = + - @ tab or CR, unless a plain number */
-export function isFormulaCell(cell: string): boolean {
-  if (/^[\t\r]/.test(cell)) return true;
-  const c = cell.trimStart();
-  return /^[=+\-@]/.test(c) && !NUMBER.test(c);
-}
-/** CSV cells that a spreadsheet would run as a formula (3.3). */
-export function formulaCellCount(csv: string): number {
-  return csvCells(csv).filter(isFormulaCell).length;
-}
-/** formula cells in `after` that `before` did not hold (multiset by cell text): what this edit added */
-export function newFormulaCells(before: string, after: string): number {
-  const had = new Map<string, number>();
-  for (const c of csvCells(before)) if (isFormulaCell(c)) had.set(c, (had.get(c) ?? 0) + 1);
-  let n = 0;
-  for (const c of csvCells(after)) {
-    if (!isFormulaCell(c)) continue;
-    const k = had.get(c) ?? 0;
-    if (k > 0) had.set(c, k - 1);
-    else n++;
-  }
-  return n;
 }

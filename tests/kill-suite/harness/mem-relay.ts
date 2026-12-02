@@ -17,6 +17,8 @@ export interface Room {
   revoked: Map<string, bigint>; caps: Map<string, Uint8Array[]>; ckpts: Map<string, Ckpt>; active: Uint8Array | null; prevVerified: Uint8Array | null;
   stamps: Map<string, Uint8Array>; blobs: Map<string, Uint8Array>; ckptBlobs: Map<string, { data: Uint8Array; ms: number }>; lastRecordHash: Uint8Array;
   prunedThrough: bigint; trimThrough: bigint; chainAt: Map<bigint, Uint8Array>; presigned: Map<string, number>;
+  /** B5 single-use edit-link boxes: lookup key hex to sealed box, burned on first claim */
+  boxes: Map<string, Uint8Array>;
 }
 interface Conn {
   id: number; room: Room; authed: boolean; capId?: Uint8Array; role: number; chain: Uint8Array[]; sentCaps: Set<string>;
@@ -297,7 +299,17 @@ export class MemRelay {
     if (c.role < need) { this.error(c, ERR.CAP_DENIED, "capability denied", f.requestId); return; }
     if (f.epoch !== room.curEpoch) { this.error(c, ERR.EPOCH_STALE, "epoch stale", f.requestId); return; }
     const op = W.decodeClientOp(f.body);
-    if (!eq(op.capId, c.capId!)) { this.error(c, ERR.CAP_DENIED, "cap mismatch", f.requestId); return; }
+    // P0-3 tail recovery: a member may re-upload another member's signed op bytes verbatim
+    // (the op is self-authenticating). The author's own chain must back the signature.
+    const reupload = !eq(op.capId, c.capId!);
+    let authorLeaf = W.decodeCapCert(c.chain[0]);
+    if (reupload) {
+      const achain = room.caps.get(key(op.capId));
+      if (!achain) { this.error(c, ERR.CAP_DENIED, "unknown author cap", f.requestId); return; }
+      authorLeaf = W.decodeCapCert(achain[0]);
+      if (!eq(authorLeaf.capId, op.capId) || authorLeaf.role < need) { this.error(c, ERR.CAP_DENIED, "author role", f.requestId); return; }
+      if (room.revoked.has(key(op.capId))) { this.error(c, ERR.REVOKED, "author revoked", f.requestId); return; }
+    }
     if (!C.checkParents(op.parents)) { this.error(c, ERR.BAD_FRAME, "parents", f.requestId); return; }
     this.refill(c); if (c.opTokens < 1) { this.error(c, ERR.RATE, "rate", f.requestId); return; }
     // AINV-06: one op bucket per sponsor across all of its agents (E-A2)
@@ -309,8 +321,7 @@ export class MemRelay {
       if (sb.tokens < 1) { this.error(c, ERR.RATE, "sponsor rate", f.requestId); return; }
     }
     c.opTokens -= 1; if (sb) sb.tokens -= 1;
-    const leaf = W.decodeCapCert(c.chain[0]);
-    try { C.verifyOpSig(f.body, f.type, room.roomId, f.epoch, leaf.subjectPub); } catch { this.error(c, ERR.AUTH_FAILED, "op signature", f.requestId); return; }
+    try { C.verifyOpSig(f.body, f.type, room.roomId, f.epoch, authorLeaf.subjectPub); } catch { this.error(c, ERR.AUTH_FAILED, "op signature", f.requestId); return; }
     const dup = room.opIds.get(key(op.opId));
     if (dup !== undefined) { this.send(c, W.FT.OP_ACK, W.encodeOpAck({ opId: op.opId, seq: dup, chainHash: room.chainAt.get(dup)! }), f.requestId); return; }
     const row = this.append(room, f.type, f.epoch, f.body, op.opId, op.capId);
@@ -421,6 +432,15 @@ export class MemRelay {
       this.rooms.set(k, this.newRoom(r.roomId, r.adminPub));
       return json(201, {});
     }
+    const boxGet = /^\/v1\/box\/([A-Za-z0-9_-]+)$/.exec(p);
+    if (boxGet && req.method === "GET") {
+      // single-use claim (B5): the lookup key is the capability; the box is burned atomically with the read
+      for (const room of this.rooms.values()) {
+        const b = room.boxes.get(boxGet[1]!);
+        if (b) { room.boxes.delete(boxGet[1]!); return { status: 200, headers: { "content-type": "application/octet-stream", "content-length": String(b.length) }, body: b }; }
+      }
+      return json(404, { error: "LINK_SPENT" });
+    }
     const blobM = /^\/v1\/blob\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)$/.exec(p);
     if (blobM) {
       const room = this.rooms.get(blobM[1]); if (!room) return json(404, {});
@@ -431,7 +451,7 @@ export class MemRelay {
       const b = room.blobs.get(blobM[2]); if (!b) return json(404, {});
       return { status: 200, headers: { "content-type": "application/octet-stream", "content-length": String(b.length) }, body: b };
     }
-    const m = /^\/v1\/rooms\/([A-Za-z0-9_-]+)\/(checkpoints\/([A-Za-z0-9_-]+)|blobs\/presign-put|blobs\/presign-get)$/.exec(p);
+    const m = /^\/v1\/rooms\/([A-Za-z0-9_-]+)\/(checkpoints\/([A-Za-z0-9_-]+)|blobs\/presign-put|blobs\/presign-get|box\/([A-Za-z0-9_-]+))$/.exec(p);
     if (!m || u.search || p.includes("%")) return json(m ? 400 : 404, {});
     const room = this.rooms.get(m[1]); if (!room) return json(404, { error: "ROOM_NOT_FOUND" });
     const body = req.body ?? new Uint8Array();
@@ -455,6 +475,15 @@ export class MemRelay {
       this.httpReplay.set(rk, this.now());
       if (!eq(C.sha256(body), cs)) return json(400, {});
     } catch { return json(401, {}); }
+    if (m[4]) {
+      if (req.method !== "PUT") return json(405, {});
+      if (role < 3) return json(403, {});
+      if (body.length !== 108) return json(400, { error: "BAD_BOX" });
+      const lk = m[4]!;
+      if (room.boxes.has(lk)) return json(409, {});
+      room.boxes.set(lk, body);
+      return json(201, {});
+    }
     if (m[3]) {
       const id = m[3];
       if (req.method === "PUT") {
@@ -487,14 +516,14 @@ export class MemRelay {
     return {
       roomId, adminPub, curEpoch: 0, headSeq: 0n, headHash: zeros(32), log: [], opIds: new Map(), revoked: new Map(), caps: new Map(), ckpts: new Map(),
       active: null, prevVerified: null, stamps: new Map(), blobs: new Map(), ckptBlobs: new Map(), lastRecordHash: zeros(32), prunedThrough: 0n, trimThrough: 0n,
-      chainAt: new Map([[0n, zeros(32)]]), presigned: new Map(),
+      chainAt: new Map([[0n, zeros(32)]]), presigned: new Map(), boxes: new Map(),
     };
   }
   room(roomB64u: string): Room | undefined { return this.rooms.get(roomB64u); }
   /** Deep copy of a room for rollback simulations. */
   snapshotRoom(roomB64u: string): Room {
     const r = this.rooms.get(roomB64u)!;
-    return { ...r, log: [...r.log], opIds: new Map(r.opIds), revoked: new Map(r.revoked), caps: new Map(r.caps), ckpts: new Map(r.ckpts), stamps: new Map(r.stamps), chainAt: new Map(r.chainAt), blobs: new Map(r.blobs), ckptBlobs: new Map(r.ckptBlobs), presigned: new Map(r.presigned) };
+    return { ...r, log: [...r.log], opIds: new Map(r.opIds), revoked: new Map(r.revoked), caps: new Map(r.caps), ckpts: new Map(r.ckpts), stamps: new Map(r.stamps), chainAt: new Map(r.chainAt), blobs: new Map(r.blobs), ckptBlobs: new Map(r.ckptBlobs), presigned: new Map(r.presigned), boxes: new Map(r.boxes) };
   }
   restoreRoom(roomB64u: string, r: Room) { this.rooms.set(roomB64u, r); for (const c of this.conns) if (b64u(c.room.roomId) === roomB64u) c.room = r; }
   dropAll(roomB64u?: string) { for (const c of [...this.conns]) if (!roomB64u || b64u(c.room.roomId) === roomB64u) c.kill(1006); }

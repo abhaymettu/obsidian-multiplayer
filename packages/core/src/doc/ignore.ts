@@ -25,3 +25,15 @@ export function ignoredByDefault(rel: string): boolean {
   }
   return false;
 }
+
+/**
+ * P0-8 (CARBON-SYSTEMS-CRITIQUE row 14): names that editors, sync tools and the OS leave next to a note for a moment
+ * or by accident: vim backup, swap and probe files, Emacs locks, JetBrains safe-write temps, Syncthing and Dropbox
+ * conflict copies, iCloud placeholders, Finder metadata. The disk peer never shares one and never reads a rename onto
+ * one as a move (a safe-write save renames the note away and writes it back).
+ */
+const ARTIFACT = /~$|\.sw[a-p]$|^\.#|^4913$|___jb_(tmp|old)___$|\.sync-conflict-|\(Conflicted copy|^\..+\.icloud$|^\.DS_Store$/;
+export function artifactName(rel: string): boolean {
+  const name = rel.slice(rel.lastIndexOf("/") + 1);
+  return ARTIFACT.test(name);
+}

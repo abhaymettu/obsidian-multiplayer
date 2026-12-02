@@ -104,8 +104,8 @@ describe("design-gate 140239 core lines", () => {
     }
     await w.settle(3000);
     const left = w.bob.share.files().length;
-    console.log("[dg C38] Bob files left", left, "alerts", JSON.stringify(w.alice.alerts("ERR_MASS_DELETE")));
-    expect(w.alice.alerts("ERR_MASS_DELETE").length).toBe(1);
+    console.log("[dg C38] Bob files left", left, "alerts", JSON.stringify(w.alice.alerts("MASS_DELETE_HELD")));
+    expect(w.alice.alerts("MASS_DELETE_HELD").length).toBe(1);   // P0-4: held (Share delete | Undo), not detached
     expect(left).toBeGreaterThanOrEqual(30 - 5);
   }, 120000);
 

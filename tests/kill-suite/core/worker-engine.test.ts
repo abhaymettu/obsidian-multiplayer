@@ -32,6 +32,8 @@ describe("engine Worker (4.3)", () => {
     expect(sb.state).toBe("live"); expect(sb.role).toBe(3);
     expect(sb.files()).toEqual(["x.md"]);
     expect(sb.safetyFingerprint()).toBe(sa.safetyFingerprint());
+    // the words change per op, so the seq they were read at crosses the worker with them (PKT-2 SAS seq)
+    expect(sb.safetySeq()).toBe(sa.safetySeq()); expect(BigInt(sa.safetySeq())).toBeGreaterThan(0n);
     expect(b.engine.shares().map((s) => s.roomIdB64u)).toEqual([sa.roomIdB64u]);
     expect(b.alerts()).toEqual([]);
   });

@@ -13,7 +13,7 @@ export async function run(argv = process.argv.slice(2)): Promise<number> {
     installStdio: true,
     async backendFor(alias, key, o = {}) {
       const { openObre } = await import("../node/open.js");   // loads the core engine only when a relay is used
-      return (await openObre({ alias, key, home: obmpHome(process.env), slug: o.slug ?? "agent", relay: o.relay, dir: o.dir })).backend;
+      return (await openObre({ alias, key, home: obmpHome(process.env), slug: o.slug ?? "agent", relay: o.relay, dir: o.dir, onKey: o.onKey })).backend;
     },
   });
   // a one-shot command is done once main returns: flush stdio, then the bin exits even if an engine timer or socket

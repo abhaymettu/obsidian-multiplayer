@@ -1,9 +1,9 @@
 {
   "id": "multiplayer",
   "name": "Multiplayer",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "minAppVersion": "1.11.4",
   "description": "Live co-editing of a note or folder, end-to-end encrypted. Uses the network to reach a relay server. No account required.",
   "author": "Abhay Mettu",
-  "isDesktopOnly": false
+  "isDesktopOnly": true
 }

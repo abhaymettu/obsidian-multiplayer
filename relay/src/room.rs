@@ -313,6 +313,13 @@ struct Sock {
     sent_caps: HashSet<[u8; 16]>,
 }
 
+struct PendingOp {
+    entry: SeqEntry,
+    op_id: [u8; 16],
+    cap_id: [u8; 16],
+    waiters: Vec<(u64, u32)>,
+}
+
 pub struct Room {
     sh: Arc<Shared>,
     gen: u64,
@@ -345,6 +352,11 @@ pub struct Room {
     sponsor_buckets: HashMap<[u8; 32], Bucket>,
     room_bucket: Bucket,
     agent_room_bucket: Bucket,
+    /// Accepted ops not yet committed. Their seqs chain past head_seq, but nothing exposes them
+    /// before the batch commit returns; OP_ACK and fan-out happen only in flush_pending.
+    pending_ops: Vec<PendingOp>,
+    pending_bytes: u64,
+    flush_at: Option<tokio::time::Instant>,
 }
 
 pub fn tag(room_id: &[u8]) -> String {
@@ -405,6 +417,9 @@ impl Room {
             sponsor_buckets: HashMap::new(),
             room_bucket: Bucket::new(lim.room_op_rate, lim.room_op_burst),
             agent_room_bucket: Bucket::new(lim.agent_room_rate, lim.agent_room_burst),
+            pending_ops: Vec::new(),
+            pending_bytes: 0,
+            flush_at: None,
         };
         r.active = match row.active_ckpt {
             Some(id) => store::ckpt(&r.sh.db.lock().unwrap(), &room_id, &id)?,
@@ -472,6 +487,9 @@ impl Room {
         let mut next_maint = tokio::time::Instant::now() + maint_every;
         let mut busy_run = 0u32;
         loop {
+            if self.flush_at.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                self.flush_pending();
+            }
             // try_recv spends no coop budget: a long busy run yields now and then to the worker's other tasks.
             busy_run += 1;
             if busy_run % 64 == 0 {
@@ -501,7 +519,14 @@ impl Room {
                     None => (agentq.pop_front().unwrap(), false),
                 }
             } else {
+                let flush_time = self.flush_at.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600));
+                let flush_sleep = tokio::time::sleep_until(flush_time);
+                tokio::pin!(flush_sleep);
                 tokio::select! {
+                    _ = &mut flush_sleep => {
+                        self.flush_pending();
+                        continue;
+                    }
                     c = rx.recv() => match c {
                         Some(c) => (c, false),
                         None => return,
@@ -513,6 +538,7 @@ impl Room {
                     }
                     _ = idle_check.tick() => {
                         if self.socks.is_empty() && last.elapsed() >= idle {
+                            self.flush_pending();
                             self.maintain();
                             if self.sh.clone().try_evict(&self.room_id, self.gen, &mut rx) {
                                 while let Ok(c) = rx.try_recv() {
@@ -529,6 +555,7 @@ impl Room {
             last = tokio::time::Instant::now();
             match c {
                 Cmd::Evict => {
+                    self.flush_pending();
                     if self.socks.is_empty() && joins.is_empty() && agentq.is_empty() && self.sh.clone().try_evict(&self.room_id, self.gen, &mut rx) {
                         while let Ok(c) = rx.try_recv() {
                             self.handle(c);
@@ -603,7 +630,9 @@ impl Room {
         store::ckpt_covers_hash(&self.sh.db.lock().unwrap(), &self.room_id, seq).ok().flatten().and_then(|h| wire::parse_ckpt_header(&h).ok()).map(|h| h.covers_chain_hash)
     }
 
-    fn auth(&mut self, id: u64, sock: SockTx, chain: Vec<CapCert>, chain_bytes: Vec<u8>, last_seq: u64, last_hash: [u8; 32]) -> Result<Authed, u16> {
+    /// Revocation, expiry and min_epoch validity of every cert in a chain. AUTH uses the error
+    /// code directly; cross-member re-uploads use the same decision and map it to capability denied.
+    fn check_chain_current(&self, chain: &[CapCert]) -> Result<(), u16> {
         let leaf = &chain[0];
         // NEG-21: a sponsored agent whose sponsor is revoked has no valid chain (2); its own revocation is 7.
         let sponsored = chain.len() == 2 && chain[1].role != 4;
@@ -618,6 +647,13 @@ impl Room {
         if chain.iter().any(|c| (c.expires_at != 0 && now_s >= c.expires_at) || c.min_epoch > self.cur_epoch) {
             return Err(err::AUTH_FAILED);
         }
+        Ok(())
+    }
+
+    fn auth(&mut self, id: u64, sock: SockTx, chain: Vec<CapCert>, chain_bytes: Vec<u8>, last_seq: u64, last_hash: [u8; 32]) -> Result<Authed, u16> {
+        self.check_chain_current(&chain)?;
+        let leaf = &chain[0];
+        let sponsored = chain.len() == 2 && chain[1].role != 4;
         if self.socks.len() >= self.sh.limits.sockets_per_room {
             return Err(err::QUOTA_EXCEEDED);
         }
@@ -821,7 +857,10 @@ impl Room {
             ft::STAMP_PUT => self.stamp(id, &h, body, role),
             ft::CHECKPOINT_COMMIT => self.ckpt_commit(id, &h, body, role, cap_id, subject_pub),
             ft::CHECKPOINT_ATTEST | ft::CHECKPOINT_DISPUTE => self.attest(&h, body, role, cap_id, subject_pub),
-            ft::EPOCH_ROTATE => self.rotate(id, &h, body, role),
+            ft::EPOCH_ROTATE => {
+                self.flush_pending();
+                self.rotate(id, &h, body, role)
+            }
             _ => Err(err::BAD_FRAME),
         };
         if let Err(code) = res {
@@ -830,38 +869,103 @@ impl Room {
     }
 
     fn op(&mut self, id: u64, h: &Header, body: &[u8]) -> Result<(), u16> {
-        // Role, cap_id and signature were checked by the socket task against this socket's chain.
+        // Role and rate were checked by the socket task. Same-cap ops had their signature verified
+        // there; a re-uploaded op carrying another member's cap is validated here against the
+        // author's stored chain (P0-3 tail recovery).
         if h.epoch != self.cur_epoch {
             return Err(err::EPOCH_STALE);
         }
         let op_id = wire::a16(body);
         let cap_id = wire::a16(&body[16..]);
+        let sender_cap = match self.socks.get(&id) {
+            Some(s) => s.cap_id,
+            None => return Err(err::AUTH_FAILED),
+        };
+        if cap_id != sender_cap {
+            let need = if h.ftype == ft::OP_DELTA { 3 } else { 2 };
+            let parsed = wire::parse_client_op(body)?;
+            let chain = match self.chain_for(&cap_id).cloned() {
+                Some(c) => c,
+                None => return Err(err::WS_CAPABILITY_DENIED),
+            };
+            let mut r = wire::Rd::new(&chain);
+            let certs = wire::parse_chain(&mut r)?;
+            let leaf = certs.first().ok_or(err::WS_CAPABILITY_DENIED)?;
+            if leaf.cap_id != cap_id || leaf.role < need {
+                return Err(err::WS_CAPABILITY_DENIED);
+            }
+            self.check_chain_current(&certs).map_err(|_| err::WS_CAPABILITY_DENIED)?;
+            if !sig::verify(&leaf.subject_pub, &parsed.sig_msg(h.ftype, &self.room_id, h.epoch), &parsed.sig) {
+                return Err(err::AUTH_FAILED);
+            }
+        }
         // Rate tiers before the dedupe read, so a flood past its budget costs no SQLite work (a refused
-        // retry of an op already sequenced is retried later and then answered by the dedupe).
-        if !self.take_rate(id, &cap_id, body.len()) {
+        // retry of an op already sequenced is retried later and then answered by the dedupe). The
+        // sender's cap is charged, so carrying another member's op never spends the author's budget.
+        if !self.take_rate(id, &sender_cap, body.len()) {
             return Err(err::RATE_LIMITED);
         }
         if let Ok(Some((seq, ch))) = store::op_ack_for(&self.sh.db.lock().unwrap(), &self.room_id, &op_id) {
             self.ack(id, &op_id, seq, &ch, h.request_id);
             return Ok(());
         }
-        if self.storage + body.len() as u64 > self.sh.limits.room_storage_max || !self.sh.storage_take(body.len() as u64) {
+        if let Some(p) = self.pending_ops.iter_mut().find(|p| p.op_id == op_id) {
+            p.waiters.push((id, h.request_id));
+            return Ok(());
+        }
+        if self.storage + self.pending_bytes + body.len() as u64 > self.sh.limits.room_storage_max || !self.sh.storage_take(body.len() as u64) {
             return Err(err::QUOTA_EXCEEDED);
         }
-        let seq = self.head_seq + 1;
-        let ch = wire::chain_hash(&self.head_hash, seq, h.epoch, h.ftype, body);
-        let e = SeqEntry { seq, prev_chain_hash: self.head_hash, chain_hash: ch, ts_ms: self.now(), entry_type: h.ftype, epoch: h.epoch, entry: body.to_vec() };
-        if let Err(x) = store::append(&mut self.sh.db.lock().unwrap(), &self.room_id, &e, Some(&op_id), Some(&cap_id), None, &[]) {
-            tracing::error!(room = %self.tag, "append failed: {x}");
-            self.sh.storage_give(body.len() as u64);
-            return Err(err::QUOTA_EXCEEDED);
+        let (seq, prev) = match self.pending_ops.last() {
+            Some(p) => (p.entry.seq + 1, p.entry.chain_hash),
+            None => (self.head_seq + 1, self.head_hash),
+        };
+        let ch = wire::chain_hash(&prev, seq, h.epoch, h.ftype, body);
+        let e = SeqEntry { seq, prev_chain_hash: prev, chain_hash: ch, ts_ms: self.now(), entry_type: h.ftype, epoch: h.epoch, entry: body.to_vec() };
+        self.pending_bytes += body.len() as u64;
+        self.pending_ops.push(PendingOp { entry: e, op_id, cap_id, waiters: vec![(id, h.request_id)] });
+        if self.pending_ops.len() >= 64 {
+            self.flush_pending();
+        } else if self.flush_at.is_none() {
+            // P0-3: ops landing in a short window share one transaction and one FULL fsync.
+            self.flush_at = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(3));
         }
-        self.head_seq = seq;
-        self.head_hash = ch;
-        self.storage += body.len() as u64;
-        self.ack(id, &op_id, seq, &ch, h.request_id);
-        self.fanout_entry(&e, Some(id));
         Ok(())
+    }
+
+    /// Commit the collected op batch, then acknowledge and fan out every row. Until this point the
+    /// rows exist only in this actor's memory, so a crash can never produce an ack for a missing row.
+    fn flush_pending(&mut self) {
+        self.flush_at = None;
+        if self.pending_ops.is_empty() {
+            return;
+        }
+        let ops = std::mem::take(&mut self.pending_ops);
+        let rows: Vec<_> = ops.iter().map(|p| store::OpAppend { entry: &p.entry, op_id: &p.op_id, cap_id: &p.cap_id }).collect();
+        if let Err(x) = store::append_ops(&mut self.sh.db.lock().unwrap(), &self.room_id, &rows) {
+            tracing::error!(room = %self.tag, "batch append failed: {x}");
+            let bytes: u64 = ops.iter().map(|p| p.entry.entry.len() as u64).sum();
+            self.pending_bytes = self.pending_bytes.saturating_sub(bytes);
+            self.sh.storage_give(bytes);
+            for p in &ops {
+                for (sock, req) in &p.waiters {
+                    self.reply_err(*sock, err::QUOTA_EXCEEDED, *req);
+                }
+            }
+            return;
+        }
+        for p in ops {
+            let len = p.entry.entry.len() as u64;
+            self.pending_bytes = self.pending_bytes.saturating_sub(len);
+            self.head_seq = p.entry.seq;
+            self.head_hash = p.entry.chain_hash;
+            self.storage += len;
+            for (sock, req) in &p.waiters {
+                self.ack(*sock, &p.op_id, p.entry.seq, &p.entry.chain_hash, *req);
+            }
+            let except = p.waiters.first().map(|(sock, _)| *sock);
+            self.fanout_entry(&p.entry, except);
+        }
     }
 
     /// AINV-06 tiers past the per-socket bucket (ws.rs): per cap 120/s, per agent sponsor 120/s, 2 MiB/s
@@ -1173,6 +1277,9 @@ impl Room {
     /// Prune 24 h after VERIFIED (5.11) and drop uploads never committed within 1 h (5.15).
     fn maintain(&mut self) {
         let now = self.now();
+        // B5 boxes carry a 24 h link cert lifetime: an unclaimed box past that lifetime is useless,
+        // so the room sweep burns it rather than keeping the sealed key material around.
+        let _ = store::boxes_expire(&self.sh.db.lock().unwrap(), &self.room_id, now.saturating_sub(DAY_MS));
         if let Some(v) = self.verified.as_ref() {
             if v.verified_ms.is_some_and(|t| now >= t + DAY_MS) && v.covers_seq > self.pruned_upto {
                 let rid = &self.room_id[..];

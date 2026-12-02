@@ -1,6 +1,6 @@
 {
   "name": "obsidian-multiplayer",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Live co-editing for Obsidian notes and folders, end-to-end encrypted.",
@@ -12,8 +12,9 @@
     "test": "node --import ./test/hooks.mjs --test --experimental-strip-types test/*.test.ts"
   },
   "dependencies": {
-    "@obsidian-mp/core": "workspace:*",
     "@noble/hashes": "2.4.0",
+    "@obsidian-mp/core": "workspace:*",
+    "fflate": "0.8.3",
     "monkey-around": "3.0.0"
   },
   "devDependencies": {

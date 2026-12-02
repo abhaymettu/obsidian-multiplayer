@@ -1,3 +1,4 @@
+import type { SyncScope } from "./sync-scope.js";
 // Public API of @obsidian-mp/core, SPEC section 4.1 verbatim.
 // BUILD-3 codes against exactly these types; any change is a contract bump through the driver.
 
@@ -69,6 +70,13 @@ export interface DiskPort {                // Obsidian Vault, Node fs, or none (
   trash(path: string): Promise<void>;                 // Obsidian .trash
   watch(cb: (ev: { kind: "create" | "modify" | "delete" | "rename"; path: string; oldPath?: string }) => void): () => void;
   caseInsensitive: boolean; illegalChars: RegExp;
+  /** P0-8: the volume treats the NFC and NFD spellings of a name as one file (APFS). Unset: same as caseInsensitive.
+   *  The plugin sets both from a boot probe of the vault volume (NTFS folds case but keeps both spellings apart). */
+  normInsensitive?: boolean;
+  /** P0-4 (design-gate C23): a file or folder exists at `path`. Cold start trips DETACHED only when the share root
+   *  itself is missing; a root still there with every file gone is a mass delete, held for Share delete | Undo.
+   *  Unset: a root with nothing listed under it counts as missing (the pre-P0-4 reading). */
+  exists?(path: string): Promise<boolean>;
 }
 export interface EditorPort {              // one per bound CM6 view
   docId: DocId; applyRemote(changes: TextDelta[], scrollAnchor: boolean): void; text(): string;
@@ -91,11 +99,17 @@ export interface EngineOptions {
   platform: "desktop" | "mobile" | "web" | "node"; relayUrl: string; deviceName: string;
   agent?: string;                          // agent peer name: presence flags bit0 agent
   initials?: string;                       // explicit initials, else derived from deviceName (B24)
+  /** P0-5: what Obsidian Sync syncs (plugin, from Sync's settings); shares it covers run in dual-channel mode */
+  syncScope?: SyncScope | null;
 }
 export interface Engine {
   createShare(rootPath: string, kind: "note" | "folder"): Promise<ShareHandle>;
   mountShare(invite: Invite, rootPath: string): Promise<ShareHandle>;      // member invite or link fragment
-  shares(): ShareHandle[]; suspend(): Promise<void>; resume(): Promise<void>; dispose(): Promise<void>;
+  shares(): ShareHandle[]; suspend(o?: { drainMs?: number }): Promise<void>; resume(): Promise<void>; dispose(): Promise<void>;
+  /** P0-5: Sync's settings changed (turned on or off, a folder excluded): every share re-applies dual-channel mode */
+  setSyncScope?(s: SyncScope | null): Promise<void>;
+  /** Web Guest "Your name" after joining: presence carries the new name; single-use links forbid a remount */
+  setName?(name: string, initials?: string): void;
   on(ev: "status" | "presence" | "alert" | "policy" | "op", cb: (x: EngineEvent) => void): () => void;
 }
 export interface ShareHandle {
@@ -109,6 +123,7 @@ export interface ShareHandle {
   claim(c: { agent: string; session: string; principal: string; path: string; resultHash: Uint8Array }): void;
   fileState(path: string): FileSyncState;  // CLEAN..DETACHED, for the status bar
   safetyFingerprint(): string;             // 6 words, section 5.8
+  safetySeq(): string;                     // the relay seq those words were read at: they change with every op
   files(): string[];                       // sorted relative paths from the index tree; "status" fires when it changes
   rotate(): Promise<void>;                 // EPOCH_ROTATE with n_revoked = 0
   rejoin(): Promise<void>;                 // leave DETACHED (5.6 step 6): drop relay state, keep LoroDocs and outbox
@@ -132,6 +147,10 @@ export interface ShareHandle {
   authorship?(path: string, from?: number, to?: number): Promise<AuthorRun[]>;   // who wrote each character (C42)
   quarantined?(): Promise<QuarantineInfo[]>;                         // entries not imported here (C46)
   diverged?(): Promise<Array<{ docIdB64u: string; path?: string }>>; // own acked entries the rules refused (C8)
+  setDual?(on: boolean): Promise<void>;                               // P0-5: Obsidian Sync covers this share (plugin, from Sync settings)
+  heldDeletes?(): Promise<string[]>;                                 // P0-4: local deletes held unsent (MASS_DELETE_HELD)
+  shareDeletes?(): Promise<number>;                                  // send them; returns deletes sent
+  undoDeletes?(): Promise<number>;                                   // write them back from the share; returns files restored
   readonly rootPath?: string;                                        // mount path; a note joined into a folder: <folder>/<name> (C5)
   rollbackCap(capId: Uint8Array, o: { fromSeq: number; toSeq?: number; revokeFirst?: boolean }): Promise<RollbackResult>;   // 3.7
 }

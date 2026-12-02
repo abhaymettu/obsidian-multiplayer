@@ -4,6 +4,7 @@ import type { Controller } from "../controller";
 import type { ShareState } from "../api";
 import { badgeEl } from "../shared/presence";
 import { reasonActions } from "./reason";
+import { safetyLabel } from "./safety-label";
 
 export const STATUS_TEXT: Record<ShareState, string> = {
   live: "Live",
@@ -100,7 +101,7 @@ export class ReasonModal extends Modal {
     const h = this.ctrl.handle(this.room);
     if (h) {
       const fp = this.contentEl.createDiv({ cls: "obmp-fingerprint" });
-      fp.createDiv({ cls: "obmp-fp-label", text: "Safety words" });
+      fp.createDiv({ cls: "obmp-fp-label", text: safetyLabel(h.safetySeq()) });
       fp.createDiv({ cls: "obmp-fp-words", text: h.safetyFingerprint() });
     }
     const row = this.contentEl.createDiv({ cls: "modal-button-container" });

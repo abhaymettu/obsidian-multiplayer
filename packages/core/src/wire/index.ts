@@ -164,20 +164,20 @@ export interface OpAck { opId: Uint8Array; seq: bigint; chainHash: Uint8Array }
 export const encodeOpAck = (a: OpAck) => cat(a.opId, u64(a.seq), a.chainHash);
 export function decodeOpAck(b: Uint8Array): OpAck { const r = new Reader(b); const o = { opId: r.bytes(16), seq: r.u64(), chainHash: r.bytes(32) }; r.end(); return o; }
 
-export interface ClientOpBody { opId: Uint8Array; capId: Uint8Array; parents: Uint8Array[]; nonce: Uint8Array; ctTag: Uint8Array; tCommit: Uint8Array; sig: Uint8Array }
-export const encodeClientOp = (o: ClientOpBody) => cat(o.opId, o.capId, u8(o.parents.length), ...o.parents, o.nonce, u32(o.ctTag.length), o.ctTag, o.tCommit, o.sig);
+export interface ClientOpBody { opId: Uint8Array; capId: Uint8Array; lastSeq: bigint; chain16: Uint8Array; parents: Uint8Array[]; nonce: Uint8Array; ctTag: Uint8Array; tCommit: Uint8Array; sig: Uint8Array }
+export const encodeClientOp = (o: ClientOpBody) => cat(o.opId, o.capId, u64(o.lastSeq), o.chain16, u8(o.parents.length), ...o.parents, o.nonce, u32(o.ctTag.length), o.ctTag, o.tCommit, o.sig);
 export function decodeClientOp(b: Uint8Array): ClientOpBody {
   const r = new Reader(b);
-  const opId = r.bytes(16), capId = r.bytes(16); const n = r.u8();
+  const opId = r.bytes(16), capId = r.bytes(16); const lastSeq = r.u64(); const chain16 = r.bytes(16); const n = r.u8();
   if (n > 8) throw new WireError("BAD_FRAME", "parents");
   const parents: Uint8Array[] = []; for (let i = 0; i < n; i++) parents.push(r.bytes(32));
   const nonce = r.bytes(24); const ctLen = r.u32();
   if (ctLen < 16) throw new WireError("BAD_FRAME", "ct_len");
-  const o = { opId, capId, parents, nonce, ctTag: r.bytes(ctLen), tCommit: r.bytes(32), sig: r.bytes(64) };
+  const o = { opId, capId, lastSeq, chain16, parents, nonce, ctTag: r.bytes(ctLen), tCommit: r.bytes(32), sig: r.bytes(64) };
   r.end(); return o;
 }
-export const encodeOpAad = (ftype: number, roomId: Uint8Array, epoch: number, opId: Uint8Array, capId: Uint8Array, parents: Uint8Array[]) =>
-  cat(u8(1), u8(ftype), roomId, u32(epoch), opId, capId, u8(parents.length), ...parents);
+export const encodeOpAad = (ftype: number, roomId: Uint8Array, epoch: number, opId: Uint8Array, capId: Uint8Array, lastSeq: bigint, chain16: Uint8Array, parents: Uint8Array[]) =>
+  cat(u8(2), u8(ftype), roomId, u32(epoch), opId, capId, u64(lastSeq), chain16, u8(parents.length), ...parents);
 
 export interface EphemeralBody { capId: Uint8Array; nonce: Uint8Array; ct: Uint8Array }
 export const encodeEphemeral = (e: EphemeralBody) => cat(e.capId, e.nonce, e.ct);

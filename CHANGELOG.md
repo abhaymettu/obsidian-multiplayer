@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.0 (2026-12-01)
+
+**Breaking**
+- The op format is version 2: each op binds the relay's last seq and chain hash it saw (24 bytes more per op). 0.2 and 0.1.x devices cannot share; update every device together.
+
+**Security and relay**
+- The relay writes every edit to disk (SQLite `synchronous = FULL`, commits grouped every 3 ms or 64 ops) before it confirms or forwards it, so a power cut no longer rolls back confirmed edits.
+- When a relay loses its last edits across a restart, the devices that hold them upload them again under the same seq and chain hash; a member's re-upload is checked against its whole certificate chain.
+- Every incoming Loro update is bounded by its header before import (change count, op span per byte, peer count), and an update that reuses op ids this device already holds with other content is refused, the device's own id included.
+- The six safety words cover the relay's live history head, so two devices on a forked relay see different words. The Paused screen shows the edit number the words were read at.
+- Share links expire after 24 hours. An Editor link works once: its key waits in a sealed relay box that the first join opens and deletes. An agent's Editor key is such a link too: its first use opens it, and `obmp-agent` keeps the opened key under its alias for mount, one-shot commands and mcp.
+- Op bodies are padded to power-of-two sizes (256 B minimum) and the last chunk of an attachment to its Padme length, so a note's size leaks less through the relay.
+
+**Plugin**
+- `main.js` is 2.2 MB (was 6.2 MB): the WASM engine is compressed inside it, with no extra file or download.
+- No browser or Electron globals are patched. The media shield acts on shared notes, their reading view and shared canvases only.
+- On desktop a minimized window keeps syncing.
+- A remote edit that touches text being composed with an IME waits until composition ends.
+- Agent screens (the agent list, Rollback and the CSV formula prompt) left the plugin; agents work through `obmp-agent`. Suggestion marks and their review in Live Preview stay, and so does **Revoke** for people and links in the Share window.
+
+**Fixes**
+- A line moved in a file on disk while someone edits it elsewhere no longer carries their edit onto the line next to it: the disk diff keeps whole lines together (diff ALGO 2), and a rejoin merge either places the edit on its own line or writes a conflict file. Two devices adding list items at the same spot both keep their items.
+- Checking an incoming edit no longer copies the whole note: each note keeps one checked copy that takes edits as they arrive (judge time flat at about 0.3 ms from 500 to 50,000 edits of history, was 3 to 63 ms), and an open editor keeps only the changes it may still need, not a full copy of the note per remote change.
+- Deleting a folder of more than 5 files (or 10% of the share) no longer detaches the share. The deletes stay on this device, unsent, behind a Share delete | Undo notice; Undo writes every file back byte for byte. Only a missing share root still detaches.
+- Obsidian Sync on a shared folder is now detected from Sync's own settings, so the stale-echo protections turn on for Sync users. The old hidden canary file never reached the other device (Sync skips dot-files); it is no longer written and leftover ones are removed.
+- File system traps: two offline devices creating the same daily note get one note with both sets of lines, not a copy; a Mac (NFD) and Linux (NFC) spelling of an accented or Korean name are one note; the plugin tests the vault's drive for case folding at startup (Android was missed) and case-only renames reach case-insensitive drives; vim and JetBrains saves stay the same note and their backup files are never shared; iCloud evicting notes sends no deletes or empty files; Excalidraw drawings sync as whole files; editing a .base keeps its comments and key order on every device.
+- Large shares: the file tree view no longer re-reads the whole tree from the CRDT on every change. A new note shows up in about 4 ms on a 10,000-note share (was about 300 ms), and a change that does not rename or move anything costs under 1 ms (`pnpm bench:scale`).
+
 ## 0.1.2 (2026-12-01)
 
 Bug fix. No interface changes.

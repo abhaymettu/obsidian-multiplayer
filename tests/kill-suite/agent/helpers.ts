@@ -7,7 +7,7 @@ import { randomBytes } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { main, NativeVaultBackend, AgentSession, type Mutants } from "@obsidian-mp/agent";
-import { makeLinkUrl, makeInvite } from "../../../packages/core/src/crypto/obre1.js";
+import { makeLinkUrl, makeInvite, SHARE_ORIGIN } from "../../../packages/core/src/crypto/obre1.js";
 import { CERT_LEN } from "../../../packages/core/src/wire/index.js";
 
 export const AGENT_PKG = fileURLToPath(new URL("../../../packages/agent-peer/", import.meta.url));
@@ -35,7 +35,7 @@ export function makeKey(o: { expiresAt?: bigint } = {}): Key {
   const kEpoch = new Uint8Array(randomBytes(32)), linkSeed = new Uint8Array(randomBytes(32)), adminPub = new Uint8Array(randomBytes(32));
   const cert = new Uint8Array(randomBytes(CERT_LEN));   // an opaque cap cert: the agent never verifies it offline
   new DataView(cert.buffer).setBigUint64(118, o.expiresAt ?? 0n);   // expiresAt (unix s, big-endian; 0 = never) after version, room, cap, 2 keys, role, minEpoch
-  const link = makeLinkUrl(new Uint8Array(randomBytes(16)), { role: 2, epoch: 0, kEpoch, linkSeed, adminPub, certs: [cert] });
+  const link = makeLinkUrl(SHARE_ORIGIN, new Uint8Array(randomBytes(16)), { role: 2, epoch: 0, kEpoch, linkSeed, adminPub, certs: [cert] });
   const invite = makeInvite({ role: 2, epoch: 0, kEpoch, adminPub, certs: [cert] });
   return { link, frag: link.slice(link.indexOf("#") + 1), kEpoch, linkSeed, invite };
 }
