@@ -175,7 +175,10 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       d.onEvents = (doc, ev) => { if (this.mirror?.doc === doc) this.mirror.apply(ev); };
       // hydration cap (SPEC 4.3 item 3, ADR-04): evicted docs live in StorePort 'docs' (snapshot) and 'pend' (updates)
       const sk = (k: string) => `${this.roomIdB64u}:${k}`;
-      const retry = async <T>(f: () => Promise<T>) => { try { return await f(); } catch (e) { if ((e as Error).name !== "InvalidStateError") throw e; await o.store.reopen(); return f(); } };
+      // one reopen at a time: a spill keeps several writes in flight, and each may see the closed database (FM-13)
+      let reopening: Promise<void> | null = null;
+      const reopen = () => (reopening ??= o.store.reopen().finally(() => { reopening = null; }));
+      const retry = async <T>(f: () => Promise<T>) => { try { return await f(); } catch (e) { if ((e as Error).name !== "InvalidStateError") throw e; await reopen(); return f(); } };
       d.cap = x.hydrationCap ?? HYDRATION_CAP[o.platform];
       if (!Number.isFinite(d.cap)) return d;
       d.io = {
@@ -199,6 +202,12 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
           finally { x.onImport?.(1, this.roomIdB64u, oh, undefined); }
           return true;
         },
+        rejectRemote: (id, oh, why) => {
+          // a cold doc's update counted in confirmed_vv when it was queued: take it back out (design-gate R3)
+          if (oh) this.room.unconfirm(id, oh);
+          if (oh) this.room.quarantine(this.quarDocOf(oh, id), null, `import failed: remote update rejected: ${why}`);
+          else emit({ type: "alert", alert: { code: "ERR_DECODE_QUARANTINED", roomIdB64u: this.roomIdB64u, detail: `queued update of doc ${hex(id)} rejected: ${why}` } });
+        },
         lostCheckpoint: (id) => this.room.fail("ERR_DECODE_QUARANTINED", `checkpoint doc ${hex(id)} quarantined: the share cannot be rebuilt without it`),
         mintPeer: (old) => {
           // PB (2.5.1): a re-mint keeps tag32(cap_id); only the 31 free bits change
@@ -212,7 +221,8 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         },
         localUpdate: (docId, u, meta) => { this.frDirty.add(hex(docId)); if (this.role >= 3) void this.room.submit(C.opPlain(docId, 1, u), W.FT.OP_DELTA, meta); this.schedulePersist(); if (eq(docId, INDEX_DOC_ID)) this.checkFiles(); else this.disk?.onDocChanged(docId, false); },
         changed: (id, by) => {
-          this.frDirty.add(hex(id)); this.schedulePersist();
+          { const k = hex(id); if (this.docs.docs.has(k)) this.frDirty.add(k); }   // read only for hot docs (drained); a cold doc read on hydration
+          this.schedulePersist();
           if (eq(id, INDEX_DOC_ID)) { this.checkFiles(); if (by !== "localImport") { void Promise.resolve().then(() => { this.moveBeatsDelete(); this.foldTwins(); }); this.scheduleReconcile(); } }
           else if (by !== "localImport" && by !== "checkout") { this.untrashOnEdit(id); this.disk?.onDocChanged(id, true); }
         },
@@ -233,18 +243,17 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
             // Plan 2: tail entries wait until the checkpoint docs are in (barrier entries judge against that state)
             if (this.room.checkpointPending && !a.checkpoint) { this.replayBuf.push(a); return; }
             if (!a.checkpoint) { this.flushReplay(); while (this.replayWait) await this.replayWait; }
-            if (!a.checkpoint && a.author) {
-              if (a.kind === 1 && !this.docs.isHot(a.docId) && (this.isAgentAuthor(a) || this.foreignSpans(a).length)) await this.docs.ensure(a.docId);
-              const v = this.judgeEntry(a);
-              if (v) { this.rejectEntry(a, v); return; }
-            }
-            if (a.kind === 2) { this.keepProposal(a.docId, a.update, a.capId ?? undefined); a.confirm?.(); return; }
+            if (!a.checkpoint && a.author && a.kind === 1 && !this.docs.isHot(a.docId) && (this.isAgentAuthor(a) || this.foreignSpans(a).length)) await this.docs.ensure(a.docId);
             const cap = a.capId ? b64u(a.capId) : undefined, oh = a.opHash ?? "";
-            if (!a.checkpoint && x.onScratch && this.docs.isHot(a.docId)) this.scratch([a]);
-            x.onImport?.(0, this.roomIdB64u, oh, cap);
-            try { if (a.checkpoint) this.docs.importSnapshot(a.docId, a.update, oh || undefined); else this.docs.importRemote(a.docId, a.update, a.replay === true, oh, a.endVV, a.meta); }
-            catch (err) { if (err instanceof WebAssembly.RuntimeError) x.onTrap?.(this.roomIdB64u, oh, cap); throw err; }
-            finally { x.onImport?.(1, this.roomIdB64u, oh, cap); }
+            // judge (its scratch imports) and import run in one watched window (4.3 item 5, design-gate C18)
+            const done = this.watched(oh, cap, () => {
+              if (!a.checkpoint && a.author) { const v = this.judgeEntry(a); if (v) { this.rejectEntry(a, v); return true; } }
+              if (a.kind === 2) { this.keepProposal(a.docId, a.update, a.capId ?? undefined); a.confirm?.(); return true; }
+              if (!a.checkpoint && x.onScratch && this.docs.isHot(a.docId)) this.scratch([a]);
+              if (a.checkpoint) this.docs.importSnapshot(a.docId, a.update, oh || undefined); else this.docs.importRemote(a.docId, a.update, a.replay === true, oh, a.endVV, a.meta);
+              return false;
+            });
+            if (done) return;
             this.accepted(a);
             if (!this.room.outbox.length && this.docs.isHot(a.docId)) this.syncedFr.set(hex(a.docId), this.docs.get(a.docId).frontiers());
           },
@@ -254,6 +263,8 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
           presence: (p) => this.onPresence(p.capId, p.plain),
           snapshotDocs: async () => { this.flushReplay(true); while (this.replayWait) await this.replayWait; await this.adoptPending(); return this.docs.allSnapshots(); },
           flush: () => this.flushReplay(),
+          settle: async () => { this.flushReplay(true); while (this.replayWait) await this.replayWait; await this.docs.verifyCold(); },
+          watched: (key, f, capId) => this.watched(key, capId ? b64u(capId) : undefined, f),
           coalesce: (docId, updates) => this.docs.mergeUpdates(docId, updates),
           beforeFlush: () => this.disk?.dropRedundantOffline(),
           docVV: () => [],
@@ -322,12 +333,24 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     /** one buffered barrier entry: judge, then import (cold docs take the pending path) */
     private importOne(a: Applied) {
       if (a.checkpoint) { this.docs.importSnapshot(a.docId, a.update, a.opHash || undefined); return; }
-      if (a.author) { const v = this.judgeEntry(a); if (v) { this.rejectEntry(a, v); return; } }
-      if (a.kind === 2) { this.keepProposal(a.docId, a.update, a.capId ?? undefined); a.confirm?.(); return; }
       const cap = a.capId ? b64u(a.capId) : undefined, oh = a.opHash ?? "";
+      let judged = false;
+      try {
+        this.watched(oh, cap, () => {
+          if (a.author) { const v = this.judgeEntry(a); if (v) { this.rejectEntry(a, v); return; } }
+          if (a.kind === 2) { this.keepProposal(a.docId, a.update, a.capId ?? undefined); a.confirm?.(); return; }
+          judged = true;
+          this.docs.importRemote(a.docId, a.update, a.replay === true, oh, a.endVV, a.meta); this.accepted(a);
+        });
+      }
+      catch (err) { if (err instanceof WebAssembly.RuntimeError) return; if (!judged) throw err; if (oh) this.room.quarantine(this.quarDocOf(oh, a.docId), a.capId, `import failed: ${(err as Error).message}`); }
+    }
+    /** one watched window (4.3 item 5): every remote decode of `f` (judge scratch imports, the import itself) is under
+     *  the Worker's decode watchdog; a WASM trap is reported, then rethrown */
+    private watched<T>(oh: string, cap: string | undefined, f: () => T): T {
       x.onImport?.(0, this.roomIdB64u, oh, cap);
-      try { this.docs.importRemote(a.docId, a.update, a.replay === true, oh, a.endVV, a.meta); this.accepted(a); }
-      catch (err) { if (err instanceof WebAssembly.RuntimeError) { x.onTrap?.(this.roomIdB64u, oh, cap); return; } if (oh) this.room.quarantine(this.quarDocOf(oh, a.docId), a.capId, `import failed: ${(err as Error).message}`); }
+      try { return f(); }
+      catch (err) { if (err instanceof WebAssembly.RuntimeError) x.onTrap?.(this.roomIdB64u, oh, cap); throw err; }
       finally { x.onImport?.(1, this.roomIdB64u, oh, cap); }
     }
     private importRun(buf: Applied[]) {
@@ -337,22 +360,40 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         const id = all[0].docId;
         // PB (2.5.1) for ordinary authors: spans on peers not bound to the author must be verified derived peers
         let list = all;
-        if (all.some((a) => a.author && this.foreignSpans(a).length)) {
-          const doc = this.docs.get(id);
-          const keep = this.shadows.judgeMany(hex(id), doc, all.map((a) => a.update), (i, sc, fork) => { const a = all[i]!; const f = a.author ? this.foreignSpans(a) : []; const bad = f.length ? this.verifyDerived(a.docId, sc, f, fork) : null; if (bad) this.rejectEntry(a, { code: "ERR_PEER_UNBOUND", rule: "PB", detail: bad }); return !bad; });
-          list = all.filter((_a, i) => keep[i]);
-          if (!list.length) continue;
+        // a run of one names its op for the watchdog; a longer run is a "batch" (the respawn replays one by one)
+        const one = all.length === 1 ? all[0]! : null, joh = one ? one.opHash ?? "" : "batch", jcap = one?.capId ? b64u(one.capId) : undefined;
+        // one watched window (4.3 item 5, design-gate C14): the PB judge, the scratch read and the import of the run
+        let ok = false, single: Applied | null = null;
+        try {
+          this.watched(joh, jcap, () => {
+            if (all.some((a) => a.author && this.foreignSpans(a).length)) {
+              const doc = this.docs.get(id);
+              const keep = this.shadows.judgeMany(hex(id), doc, all.map((a) => a.update), (i, sc, fork) => { const a = all[i]!; const f = a.author ? this.foreignSpans(a) : []; const bad = f.length ? this.verifyDerived(a.docId, sc, f, fork) : null; if (bad) this.rejectEntry(a, { code: "ERR_PEER_UNBOUND", rule: "PB", detail: bad }); return !bad; });
+              list = all.filter((_a, i) => keep[i]);
+              if (!list.length) return;
+            }
+            if (x.onScratch && this.docs.isHot(id)) this.scratch(list);
+            if (!this.docs.isHot(id)) return;
+            if (list.length > 1) {
+              try { this.docs.importRemoteBatch(id, list.map((a) => ({ update: a.update, own: a.replay === true, endVV: a.endVV, meta: a.meta }))); ok = true; for (const a of list) this.accepted(a); }
+              catch (err) { if (err instanceof WebAssembly.RuntimeError) throw err; }
+            } else {
+              const a = list[0]!; single = a; ok = true;
+              this.docs.importRemote(a.docId, a.update, a.replay === true, a.opHash ?? "", a.endVV, a.meta); this.accepted(a);
+            }
+          });
         }
-        let ok = false;
-        if (x.onScratch && this.docs.isHot(id)) this.scratch(list);
-        // a run of one (an idle live frame) takes the per-op path below, so a decode watchdog names its op hash
-        if (list.length > 1) {
-          x.onImport?.(0, this.roomIdB64u, "batch", undefined);
-          try { if (this.docs.isHot(id)) { this.docs.importRemoteBatch(id, list.map((a) => ({ update: a.update, own: a.replay === true, endVV: a.endVV, meta: a.meta }))); ok = true; for (const a of list) this.accepted(a); } }
-          catch (err) { if (err instanceof WebAssembly.RuntimeError) { x.onTrap?.(this.roomIdB64u, "batch", undefined); return; } }
-          finally { x.onImport?.(1, this.roomIdB64u, "batch", undefined); }
+        catch (err) {
+          if (err instanceof WebAssembly.RuntimeError) return;          // reported by the window; the Worker is replaced
+          const a = single as Applied | null;
+          if (!a) throw err;
+          const oh = a.opHash ?? "";
+          if (oh) this.room.quarantine(this.quarDocOf(oh, a.docId), a.capId, `import failed: ${(err as Error).message}`); else emit({ type: "alert", alert: { code: "ERR_DECODE_QUARANTINED", roomIdB64u: this.roomIdB64u, detail: `checkpoint doc: ${(err as Error).message}` } });
         }
-        if (!ok) for (const a of list) {     // one by one: a bad entry is quarantined alone, as on the unbatched path
+        if (!list.length) continue;
+        // a cold doc's entries queue (no decode); after a failed batch import each entry gets its own window, so a bad
+        // entry is quarantined alone, as on the unbatched path
+        if (!ok) for (const a of list) {
           const cap = a.capId ? b64u(a.capId) : undefined, oh = a.opHash ?? "";
           x.onImport?.(0, this.roomIdB64u, oh, cap);
           try { this.docs.importRemote(a.docId, a.update, a.replay === true, oh, a.endVV, a.meta); this.accepted(a); }
@@ -457,7 +498,8 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       if (this.docs.has(a.docId) && !this.docs.isHot(a.docId)) {
         // a derived peer re-hashes from commit messages and an agent append is judged on content: both need the doc
         // (apply() and catch-up replay load it first; this is the fallback when it could not be loaded)
-        try { this.docs.get(a.docId); } catch {
+        try { this.docs.get(a.docId); } catch (err) {
+          if (err instanceof WebAssembly.RuntimeError) throw err;    // a trap goes to the window (design-gate R9)
           if (!foreign.length) return agent ? ruleCheck(bodyEffects(false)) : null;
           return { code: "ERR_PEER_UNBOUND", rule: "PB", detail: "unbound peer on a cold doc not loaded: not verifiable" };
         }
@@ -834,7 +876,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       for (const id of l) { const n = this.nodeById(id); if (!n || n.isDeleted()) continue; try { n.move(t); n.data.set("twin", 1); } catch { /* already moved */ } }
       this.docs.index().commit({ message: JSON.stringify({ kind: "fold-twins" }) });
     }
-    private viewCache: { key: string; files: Array<{ rel: string; id: DocId }>; byRel: Map<string, DocId>; byId: Map<string, string>; nodes: Map<string, string>; meta: Map<string, Record<string, unknown>>; folders: Map<string, string>; folderPath: Map<string, string>; merged: Set<string> } | null = null;
+    private viewCache: { key: string; files: Array<{ rel: string; did: string }>; byRel: Map<string, string>; byId: Map<string, string>; nodes: Map<string, string>; meta: Map<string, Record<string, unknown>>; folders: Map<string, string>; folderPath: Map<string, string>; merged: Set<string> } | null = null;
     /**
      * Device projection of tree names (SPEC 7.4, 02 3.5): live siblings whose names collide under the comparison
      * key (NFC, plus case fold when DiskPort.caseInsensitive) keep the name for the lowest (lamport, peer) creation
@@ -843,7 +885,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
      */
     /** escaped segment per raw name (esc is pure for one disk port), and parsed doc id per stored doc_id string:
      *  the view walk reads both for every node (P0-8 item 7, profiled 2026-12-01) */
-    private escMemo = new Map<string, string>(); private didMemo = new Map<string, DocId | null>();
+    private escMemo = new Map<string, string>();
     private projCtx: { ci: boolean; nv: boolean; esc: (name: string) => string; idx: LoroDoc } | null = null;
     private project(sibs: JNode[]): Map<JNode, string> {
       const out = new Map<JNode, string>();
@@ -890,11 +932,6 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       const esc = (name: string) => { let e = memo.get(name); if (e === undefined) { e = esc0(name); memo.set(name, e); } return e; };
       return { ci, nv, esc, idx: this.docs.index() };
     }
-    private docIdMemo(did: string): DocId | null {
-      let id = this.didMemo.get(did);
-      if (id === undefined) { if (this.didMemo.size > 200_000) this.didMemo.clear(); id = docIdOf(did); this.didMemo.set(did, id); }
-      return id;
-    }
     /** P0-8 item 7: the index tree as plain JS, kept by the index doc's events (TreeMirror), built once per index
      *  doc instance; a fresh index doc (snapshot import, rebuild) gets a fresh mirror. */
     private mirror: TreeMirror | null = null;
@@ -913,7 +950,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       if (this.viewCache && (this.viewCache.key === `s${mr.version}` || this.viewCache.key === `b${mr.batches}`)) return this.viewCache;
       if (this.viewCache && !pending && !x.mutant?.noViewPatch && this.patchView(this.viewCache, mr)) { this.viewCache.key = `s${mr.version}`; return this.viewCache; }
       const key = pending ? `b${mr.batches}` : `s${mr.version}`;
-      const v = { key, files: [] as Array<{ rel: string; id: DocId }>, byRel: new Map<string, DocId>(), byId: new Map<string, string>(), nodes: new Map<string, string>(), meta: new Map<string, Record<string, unknown>>(), folders: new Map<string, string>(), folderPath: new Map<string, string>(), merged: new Set<string>() };
+      const v = { key, files: [] as Array<{ rel: string; did: string }>, byRel: new Map<string, string>(), byId: new Map<string, string>(), nodes: new Map<string, string>(), meta: new Map<string, Record<string, unknown>>(), folders: new Map<string, string>(), folderPath: new Map<string, string>(), merged: new Set<string>() };
       this.twinNodes = [];
       const walk = (nodes: JNode[], pre: string, live: boolean) => {
         const names = live ? this.project(nodes.filter((n) => n.meta.kind !== "trash")) : null;
@@ -928,7 +965,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
           const p = name === undefined ? "" : pre ? pre + "/" + name : name;
           if (isLive && kind === "file" && typeof did === "string") {
             if (v.byId.has(did)) { this.twinNodes.push(n.id); continue; }   // a twin elsewhere in the tree: folded by a writer
-            if (!v.byRel.has(p)) { const id = this.docIdMemo(did); if (!id) continue; v.files.push({ rel: p, id }); v.byRel.set(p, id); v.byId.set(did, p); }
+            if (!v.byRel.has(p)) { if (!docIdOf(did)) continue; v.files.push({ rel: p, did }); v.byRel.set(p, did); v.byId.set(did, p); }
           }
           if (isLive && kind !== "file") { const m = merged.get(p); if (m) { m.push(...(n.children ?? [])); v.merged.add(p); continue; } merged.set(p, [...(n.children ?? [])]); v.folders.set(p, n.id); v.folderPath.set(n.id, p); continue; }
           walk(n.children ?? [], p, isLive);
@@ -968,12 +1005,12 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         if (did !== undefined) newDids.add(did);
         newPaths.add(p);
         if (kind !== "file") newFolders.set(n.id, p);
-        adds.push({ n, p, did, id: kind === "file" && did !== undefined ? this.docIdMemo(did) : null });
+        adds.push({ n, p, did, id: kind === "file" && did !== undefined ? docIdOf(did) : null });
       }
       for (const a of adds) {
         if (a.did !== undefined) { v.nodes.set(a.did, a.n.id); v.meta.set(a.did, a.n.meta); }
         if (a.n.meta.kind !== "file") { v.folders.set(a.p, a.n.id); v.folderPath.set(a.n.id, a.p); }
-        else if (a.id && a.did !== undefined) { v.files.push({ rel: a.p, id: a.id }); v.byRel.set(a.p, a.id); v.byId.set(a.did, a.p); }
+        else if (a.id && a.did !== undefined) { v.files.push({ rel: a.p, did: a.did }); v.byRel.set(a.p, a.did); v.byId.set(a.did, a.p); }
       }
       return true;
     }
@@ -983,7 +1020,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     }
     treeFiles(): Array<{ rel: string; id: DocId }> {
       if (this.rec.kind === "note") return this.rec.noteDocId ? [{ rel: basename(this.rec.rootPath), id: this.rec.noteDocId }] : [];
-      return [...this.view().files];
+      return this.view().files.map((f) => ({ rel: f.rel, id: unb64u(f.did) }));
     }
     /** Folder node for projected path parts: the longest existing projected prefix, the rest created by name. */
     folderNode(parts: string[]) {
@@ -1125,6 +1162,8 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       if (at) await this.room.saveApplied(at).catch(() => undefined);
     }
     coveredPoint(): { seq: bigint; hash: Uint8Array } | null {
+      // the checkpoint is not in: no point past covers_seq is covered, and none before it is the head's (design-gate U9)
+      if (this.room.checkpointPending) return null;
       if (!this.replayBuf.length) return { seq: this.room.head.seq, hash: this.room.head.hash };
       let first = this.replayBuf[0]!.seq;
       for (const a of this.replayBuf) if (a.seq < first) first = a.seq;
@@ -1148,7 +1187,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       if (this.rec.kind === "note") return this.rec.noteDocId!;
       const rel0 = path.startsWith(this.rec.rootPath + "/") ? path.slice(this.rec.rootPath.length + 1) : path;
       const rel = this.nfcVolume() ? rel0.normalize("NFC") : rel0;
-      const hit = this.view().byRel.get(rel); if (hit) return hit;
+      const hit = this.view().byRel.get(rel); if (hit) return unb64u(hit);
       if (!create) throw new Error(`no such path in share: ${path}`);
       // the id walks the committed view: computed before folderNode/createNode add uncommitted nodes to the tree
       const did = this.createDocId(rel);
@@ -1590,10 +1629,13 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       try {
         const n = new DataView(b.buffer, b.byteOffset + 17).getUint32(0), end = 21 + 12 * n;
         const base = W.decodeCanonVV(b.subarray(17, end)).map(([peer, counter]) => ({ peer: String(peer) as `${number}`, counter }));
-        const t = withFork(doc, base, (f) => { const upd = b.subarray(end); if (guardReusedOpIds(f, upd)) throw new Error("proposal update rejected by import guard"); f.import(upd); return projectText(f, path); });
+        // remote proposal bytes: guarded and imported in a watched window keyed by the blob's hash, a trap rethrown
+        // (4.3 item 5, design-gate R4); a blob that hung or trapped once is never decoded again
+        const key = hex(sha256(b)); if (this.room.quarantined.has(key)) return undefined;
+        const t = this.watched(key, undefined, () => withFork(doc, base, (f) => { const upd = b.subarray(end); if (guardReusedOpIds(f, upd)) throw new Error("proposal update rejected by import guard"); f.import(upd); return projectText(f, path); }));
         if (this.proposedTexts.size >= 256) this.proposedTexts.clear();
         this.proposedTexts.set(pid, t); return t;
-      } catch { return undefined; }
+      } catch (err) { if (err instanceof WebAssembly.RuntimeError) throw err; return undefined; }
     }
     /** P3 "Restore to...": every sequenced entry that changed this file, oldest first, with its author and the
      *  version right after it (restore(path, version) brings the text back to it) */
@@ -1637,7 +1679,8 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       const base = W.decodeCanonVV(b.subarray(17, end)).map(([peer, counter]) => ({ peer: String(peer) as `${number}`, counter }));
       const upd = b.subarray(end);
       // C24: the whole file (frontmatter, structured kinds), projected and ingested as read() and the disk peer do
-      const proposed = withFork(doc, base, (f1) => { if (guardReusedOpIds(f1, upd)) throw new Error("proposal update rejected by import guard"); f1.import(upd); return projectText(f1, path); });
+      const key = hex(sha256(b)); if (this.room.quarantined.has(key)) throw new Error("proposal quarantined: its bytes hung or trapped the decoder");
+      const proposed = this.watched(key, undefined, () => withFork(doc, base, (f1) => { if (guardReusedOpIds(f1, upd)) throw new Error("proposal update rejected by import guard"); f1.import(upd); return projectText(f1, path); }));
       const u = withFork(doc, base, (f2) => {
         const stable = this.docs.peer, vb = vvOf(f2), vh = vvOf(doc);
         f2.setPeerId((vb.get(String(stable)) ?? 0) === (vh.get(String(stable)) ?? 0) ? stable : C.boundPeer(this.rec.capId, new DataView(rnd(o, 4).buffer).getUint32(0) & 0x7fffffff));

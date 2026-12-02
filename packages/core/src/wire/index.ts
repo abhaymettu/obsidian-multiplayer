@@ -16,7 +16,7 @@ export const FIXED_BODY: Record<number, number> = {
 };
 /** Maximum body sizes (SPEC 5.1 B16). */
 export const MAX_BODY: Record<number, number> = {
-  0x02: 555, 0x06: 1028, 0x40: 1024, 0x14: 2 + 16 * 2000, 0x0b: 8 * 1024 * 1024, 0x50: 262144, 0x10: 1049600, 0x11: 1049600,
+  0x02: 555, 0x06: 1028, 0x40: 1024, 0x41: 1024, 0x14: 2 + 16 * 2000, 0x0b: 8 * 1024 * 1024, 0x50: 262144, 0x10: 1049600, 0x11: 1049600,
   // S2C carriers of sequenced entries (89 B header + one ClientOp): OP_FANOUT holds one; OP_BATCH is 8 MiB plus one oversize entry (body_caps)
   0x13: 89 + 1049600, 0x08: 4 + 8388608 + 89 + 1049600,
 };

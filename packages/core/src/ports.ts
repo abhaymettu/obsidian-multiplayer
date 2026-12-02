@@ -156,4 +156,4 @@ export interface ShareHandle {
 }
 export interface BoundDoc { local(tr: TextDelta[]): void; undo(): boolean; redo(): boolean; presence(p: PresenceIn): void; unbind(): void }
 
-export { createEngine } from "./engine.js";
+export { createEngine, type EngineInternals } from "./engine.js";

@@ -36,6 +36,9 @@ export interface RoomHooks {
   holdOutbox?(): boolean;
   /** end of one OP_BATCH frame: the engine imports the catch-up entries it buffered (one Loro importBatch per doc) */
   flush?(): void;
+  /** runs `f` (a remote decode) in the Worker's decode watchdog window under `key` (4.3 item 5); a trap is reported
+   *  (with `capId`, the entry's author) and rethrown */
+  watched?<T>(key: string, f: () => T, capId?: Uint8Array | null): T;
   alert(code: string, detail: string, capId?: Uint8Array): void;
   status(): void;
   /** a connect attempt failed (the relay is out of reach; the room retries with backoff) */
@@ -43,6 +46,9 @@ export interface RoomHooks {
   presence?(p: PresenceRx): void;
   stamp?(s: C.StampPlain & { deviceTag: Uint8Array; fileTag: Uint8Array; slot: number }): void;
   snapshotDocs?(): Array<[Uint8Array, Uint8Array]> | Promise<Array<[Uint8Array, Uint8Array]>>;
+  /** drain the engine's import buffer (and the cold-doc loads it waits on) and check cold docs' queued updates, so
+   *  confirmed_vv is final through the head before a checkpoint is checked (design-gate C36, U2 on ea43c53) */
+  settle?(): Promise<void>;
   /** per doc version vector as [peer, exclusive end] pairs (scratch-doc check, ADR-15) */
   docVV?(docId: Uint8Array): Array<[bigint, number]>;
   synced?(): void;
@@ -103,7 +109,7 @@ export class RoomClient {
   sent = new Map<string, Sent>();
   ownHold = new Map<bigint, Sent>();
   undecrypted: W.SequencedEntry[] = [];
-  confirmed = new Map<string, Map<bigint, number>>();
+  confirmed = new Map<string, VV>();
   /** true when a checkpoint join could not rebuild confirmed_vv exactly (bundle versions do not reproduce the header's
    *  keyed_state_digest): this device then neither attests nor disputes, so it raises no false CHECKPOINT_DISPUTE */
   confirmedApprox = false;
@@ -157,7 +163,7 @@ export class RoomClient {
       // resume from the chain point our persisted docs cover: entries after it may never have reached a snapshot
       // (a crash or a killed Worker inside the persist debounce); the HWM still guards against rollback
       const a = await this.storeOp(() => this.o.store.get("applied", this.roomB64u));
-      if (a) { const ra = new Reader(a); const seq = ra.u64(), hash = ra.bytes(32); if (seq <= this.hwm.seq) { this.head = { seq, hash }; this.chainAt.set(seq, hash); this.contStart = seq + 1n; if (ra.left > 0) this.decodeConfirmed(ra); } }
+      if (a) { const ra = new Reader(a); const seq = ra.u64(), hash = ra.bytes(32); if (seq <= this.hwm.seq) { this.head = { seq, hash }; this.chainAt.set(seq, hash); this.contStart = seq + 1n; this.confFloor = seq; if (ra.left > 0) this.decodeConfirmed(ra); } }
     }
     const rs = await this.storeOp(() => this.o.store.get("rstate", this.roomB64u));
     if (rs) this.loadRState(rs);
@@ -165,6 +171,8 @@ export class RoomClient {
     if (rt && rt.length === 36) { const r = new Reader(rt); this.recTip = r.u32(); this.lastRecordHash = r.bytes(32); }
     const q = await this.storeOp(() => this.o.store.get("quarantine", this.roomB64u));
     if (q) for (let i = 0; i + 32 <= q.length; i += 32) this.quarantined.add(kh(q.subarray(i, i + 32)));
+    const ad = await this.storeOp(() => this.o.store.get("attest", this.roomB64u));
+    if (ad && ad.length > 8) { try { const r = new Reader(ad); const at = r.u64(); this.attestDue = { q: W.decodeCkptHeader(ad.subarray(8)), at }; } catch { this.attestDue = null; } }
     // outbox: a manifest of op_ids ("outbox") plus one entry per op ("outbox-e"), so a submit writes O(1) plaintext
     const ob = await this.storeOp(() => this.o.store.get("outbox", this.roomB64u));
     if (ob) {
@@ -204,15 +212,17 @@ export class RoomClient {
   }
   private async saveHwm() {
     await this.saveRState();
+    // a checkpoint not imported yet: the head past covers_seq names state this device does not hold (design-gate C24)
+    if (this.pendingFetch) return;
     if (this.head.seq < this.hwm.seq) return; // never decreases (KILL-03B)
     this.hwm = { epoch: this.curEpoch, seq: this.head.seq, hash: this.head.hash };
     await this.storeOp(() => this.o.store.put("hwm", this.roomB64u, cat(u32(this.hwm.epoch), u64(this.hwm.seq), this.hwm.hash)));
   }
   /** Rejoin from DETACHED (5.6 B15): drop relay state, keep docs and outbox. */
   async rejoin() {
-    this.head = { seq: 0n, hash: zeros(32) }; this.hwm = { epoch: 0, seq: 0n, hash: zeros(32) }; this.chainAt.clear(); this.entryHashes.clear(); this.seqHash.clear();
+    this.head = { seq: 0n, hash: zeros(32) }; this.hwm = { epoch: 0, seq: 0n, hash: zeros(32) }; this.pendingFetch = false; this.ckptPhase = null; this.ckptTask = null; this.chainAt.clear(); this.entryHashes.clear(); this.seqHash.clear();
     this.tailEntries.clear(); this.tailEntryBytes = 0; this.tailRecovery = null; this.contStart = 1n; this.records.clear(); this.lastRecordHash = zeros(32); this.activeCkpt = zeros(16); this.coversSeq = 0n; this.coversChainHash = zeros(32); this.deferredAttest = null; this.liveHeaders.clear(); this.hdrWait.clear(); this.authorPrev.clear(); this.prevCkpt = null; this.activeAuthor = null;
-    this.confirmed.clear(); this.confLog = []; this.confirmedApprox = false; this.recTip = 0;
+    this.confirmed.clear(); this.confLog = []; this.confFloor = 0n; this.confirmedApprox = false; this.recTip = 0;
     await this.storeOp(() => this.o.store.del("rectip", this.roomB64u)).catch(() => undefined);
     await this.saveRState();
     await this.storeOp(() => this.o.store.del("hwm", this.roomB64u)); await this.storeOp(() => this.o.store.del("applied", this.roomB64u)).catch(() => undefined); this.replayTo = 0n;
@@ -419,10 +429,18 @@ export class RoomClient {
           this.send(W.FT.SYNC_REQ, W.encodeSyncReq({ sinceSeq: this.head.seq, sinceHash: this.head.hash })); return;
         }
         this.reaskFrom = null;
-        if (this.pendingFetch && this.ckptTask) await this.ckptTask();   // the checkpoint state is in before "synced"
+        if (this.pendingFetch && this.ckptTask) {
+          // the checkpoint state is in before "synced"; the HWM follows the head only then (no entry may follow to save it
+          // in afterBatch: load drops a saved point above the HWM, and the next start would pull the checkpoint again)
+          await this.ckptTask();
+          if (this.pendingFetch) return;                                 // not imported: detached
+          await this.saveHwm();
+        }
         if (this.o.hooks.beforeFlush) { try { await this.o.hooks.beforeFlush(); } catch (e) { this.o.hooks.alert("DISK_REPAIR_FAILED", String((e as Error)?.message ?? e)); } }
         if (this.state !== "live") { this.state = "live"; this.o.hooks.status(); }
-        await this.flushOutbox(); this.o.hooks.synced?.(); this.maybeElect(); return;
+        await this.flushOutbox(); this.o.hooks.synced?.(); this.maybeElect();
+        if (this.attestDue && !this.resuming) { this.resuming = true; void this.resumeAttest().catch(() => undefined).finally(() => { this.resuming = false; }); }
+        return;
       }
       case W.FT.OP_ACK: return this.onAck(f);
       case W.FT.ERROR: return this.onError(f);
@@ -585,35 +603,81 @@ export class RoomClient {
     if (r.kind === 1) {
       if (r.update.length > W.OP_BODY_MAX) { this.quarantine(oh, op.capId, "update over 1,049,600 B"); return; }
       try {
-        const m = decodeImportBlobMeta(r.update, false);
+        // the header decode reads remote bytes: it runs in a watched window too (4.3 item 5, design-gate C14)
+        // with its body checksum: a damaged update is quarantined here on every device, before it counts in
+        // confirmed_vv, not later by whichever device imports it (design-gate C33, U1 on ea43c53; ~1 ms per 900 KB)
+        const m = this.o.hooks.watched ? this.o.hooks.watched(oh, () => decodeImportBlobMeta(r.update, true), op.capId) : decodeImportBlobMeta(r.update, true);
         const bad = guardImportMeta(m, r.update.length);
         if (bad) { this.quarantine(oh, op.capId, bad); return; }
         endVV = m.partialEndVersionVector.toJSON() as Map<string, number>;
         spans = metaSpans(m); meta = m;
         if (!this.o.hooks.judges) this.advanceConfirmed(r.docId, endVV, e.seq);
-      } catch { this.quarantine(oh, op.capId, "update metadata undecodable"); return; }
+      } catch (err) { if (err instanceof WebAssembly.RuntimeError) return; this.quarantine(oh, op.capId, "update metadata undecodable"); return; }   // a trap: reported by the window, the Worker is replaced (C15)
     }
     const vv = endVV, confirm = this.o.hooks.judges && vv ? () => this.advanceConfirmed(r.docId, vv, e.seq) : undefined;
     try { await this.o.hooks.apply({ docId: r.docId, kind: r.kind, update: r.update, capId: op.capId, seq: e.seq, checkpoint: false, replay: e.seq <= this.replayTo, ...(e.tsMs > 0n ? { tsMs: Number(e.tsMs) } : {}), opHash: oh, catchup: this.state === "catching-up", endVV, spans, meta, author: info, confirm }); }
-    catch (err) { this.quarantine(oh, op.capId, `import failed: ${(err as Error).message}`); }
+    catch (err) { if (err instanceof WebAssembly.RuntimeError) return; this.quarantine(oh, op.capId, `import failed: ${(err as Error).message}`); }   // a trap: the window reports it (C12)
   }
   private advanceConfirmed(docId: Uint8Array, endVV: Map<string, number>, seq: bigint) {
-    const d = kh(docId), vv = this.confirmed.get(d) ?? new Map<bigint, number>();
-    for (const [p, c] of endVV) { const pb = BigInt(p), was = vv.get(pb) ?? 0; if (was < c) { this.confLog.push({ seq, d, p: pb, prev: was }); vv.set(pb, c); } }
-    this.confirmed.set(d, vv);
-    if (this.confLog.length > 4096 && this.confLog[0]!.seq <= this.coversSeq) { let i = 0; while (i < this.confLog.length && this.confLog[i]!.seq <= this.coversSeq) i++; this.confLog.splice(0, i); }
+    const d = kh(docId), vv = this.confirmed.get(d);
+    let nv: VV | null = null;
+    for (const [p, c] of endVV) {
+      const pb = BigInt(p), was = vv ? vvGet(vv, pb) : nv ? vvGet(nv, pb) : 0;
+      // logged even when it raises nothing: entries confirm out of seq order (an own ack ahead of buffered remote
+      // entries, a buffered run grouped by doc), and a later-seq raise may hide this one (design-gate R1)
+      if (c > 0) this.confLog.push({ seq, d, p: pb, c, prev: was });
+      if (was >= c) continue;
+      if (vv) vvSet(vv, pb, c); else if (nv) vvSet(nv, pb, c); else nv = [pb, c];
+    }
+    if (!vv && nv) this.confirmed.set(d, nv);              // no empty entry: confirmedAt drops them, n_docs counts them (C23)
+    if (this.confLog.length > 4096 && this.confLog[0]!.seq <= this.coversSeq) {
+      let i = 0; while (i < this.confLog.length && this.confLog[i]!.seq <= this.coversSeq) i++;
+      this.confLog.splice(0, i); if (this.confFloor < this.coversSeq) this.confFloor = this.coversSeq;
+    }
   }
   /** undo log of confirmed_vv raises above the active covers_seq, so an attester rebuilds confirmed_vv at exactly the
    *  header's covers_seq (5.11 B22) when its own head has already moved past it (a burst of later entries) */
-  private confLog: Array<{ seq: bigint; d: string; p: bigint; prev: number }> = [];
-  confirmedAt(seq: bigint): Map<string, Map<bigint, number>> {
-    const m = new Map<string, Map<bigint, number>>(); for (const [d, vv] of this.confirmed) m.set(d, new Map(vv));
-    for (let i = this.confLog.length - 1; i >= 0 && this.confLog[i]!.seq > seq; i--) {
-      const x = this.confLog[i]!, vv = m.get(x.d); if (!vv) continue;
-      if (x.prev === 0) vv.delete(x.p); else vv.set(x.p, x.prev);
-      if (!vv.size) m.delete(x.d);
+  private confLog: Array<{ seq: bigint; d: string; p: bigint; c: number; prev: number }> = [];
+  /** the lowest seq confirmedAt rebuilds exactly: below it the log was trimmed, or the map came from a restart or a
+   *  checkpoint join without the entries before it (design-gate U3) */
+  private confFloor = 0n;
+  /** confirmed_vv over exactly the entries with seq <= `seq` (5.11 B22). Each logged (doc, peer) counter is rebuilt
+   *  as the max of its value before the log and every logged counter at or below `seq`, so the log's order does not
+   *  matter (design-gate R1). Exact for seq >= confFloor. */
+  confirmedAt(seq: bigint): Map<string, VV> {
+    const m = new Map<string, VV>(); for (const [d, vv] of this.confirmed) m.set(d, vv.slice());
+    const keys = new Map<string, { d: string; p: bigint; v: number; late: boolean }>();
+    for (const x of this.confLog) {
+      const k = `${x.d}:${x.p}`; let r = keys.get(k);
+      if (!r) { r = { d: x.d, p: x.p, v: x.prev, late: false }; keys.set(k, r); }
+      if (x.seq <= seq) { if (x.c > r.v) r.v = x.c; } else r.late = true;
+    }
+    for (const r of keys.values()) {
+      if (!r.late) continue;
+      const vv = m.get(r.d); if (!vv) continue;
+      if (r.v === 0) vvDel(vv, r.p); else vvSet(vv, r.p, r.v);
+      if (!vv.length) m.delete(r.d);
     }
     return m;
+  }
+  /** An accepted entry's update was dropped later (a cold doc's queued update failing the import guard at hydration,
+   *  design-gate R3): its raises leave confirmed_vv, as on a device that had the doc hot and never confirmed it. When
+   *  the entry is below the log floor the map cannot be rebuilt exactly: it is marked approximate (no verdicts). */
+  unconfirm(docId: Uint8Array, opHashHex: string) {
+    const seq = this.entryHashes.get(opHashHex), d = kh(docId);
+    if (seq === undefined || seq <= this.confFloor) { this.confirmedApprox = true; return; }
+    const keys = new Map<bigint, number>();
+    for (const x of this.confLog) if (x.d === d && !keys.has(x.p)) keys.set(x.p, x.prev);
+    let hit = false;
+    this.confLog = this.confLog.filter((x) => { const drop = x.d === d && x.seq === seq; if (drop) hit = true; return !drop; });
+    if (!hit) return;
+    // the remaining entries' prev is rebuilt from each key's base: the first one's prev is what confirmedAt starts from,
+    // and it may be the dropped counter (design-gate C23 on 93fbc8c: confirmedAt resurrected it)
+    const run = new Map(keys);
+    for (const x of this.confLog) if (x.d === d) { const v = run.get(x.p)!; x.prev = v; if (x.c > v) run.set(x.p, x.c); }
+    const vv = this.confirmed.get(d); if (!vv) return;
+    for (const [p, v] of run) { if (v === 0) vvDel(vv, p); else vvSet(vv, p, v); }
+    if (!vv.length) this.confirmed.delete(d);
   }
   quarantine(opHashHex: string, capId: Uint8Array | null, detail: string) {
     this.quarantined.add(opHashHex);
@@ -623,18 +687,22 @@ export class RoomClient {
   /** Op hash (hex) of a sequenced entry, as quarantined. */
   static opHash(entry: Uint8Array) { return kh(C.sha256(entry)); }
   /** The chain point persisted docs cover; written by the engine after a docs snapshot. */
-  async saveApplied(p: { seq: bigint; hash: Uint8Array }) { await this.storeOp(() => this.o.store.put("applied", this.roomB64u, cat(u64(p.seq), p.hash, this.encodeConfirmed()))); }
+  async saveApplied(p: { seq: bigint; hash: Uint8Array }) {
+    // the map saved is confirmed_vv at exactly p.seq (design-gate U3): a restart replays only the entries after it
+    const rec = cat(u64(p.seq), p.hash, this.encodeConfirmed(this.confirmedAt(p.seq), this.confirmedApprox || p.seq < this.confFloor));
+    await this.storeOp(() => this.o.store.put("applied", this.roomB64u, rec));
+  }
   /** confirmed_vv rides with the applied point (reader 4): entries replayed after it only raise counters (max), so the
    *  map taken at persist time (at or past the point) stays exact after the replay */
-  private encodeConfirmed(): Uint8Array {
-    const parts: Uint8Array[] = [new Uint8Array([this.confirmedApprox ? 1 : 0]), u32(this.confirmed.size)];
-    for (const [d, vv] of this.confirmed) { parts.push(unhex(d), u32(vv.size)); for (const [p, c] of vv) parts.push(u64(p), u32(c)); }
+  private encodeConfirmed(m: Map<string, VV>, approx: boolean): Uint8Array {
+    const parts: Uint8Array[] = [new Uint8Array([approx ? 1 : 0]), u32(m.size)];
+    for (const [d, vv] of m) { parts.push(unhex(d), u32(vv.length / 2)); for (let i = 0; i < vv.length; i += 2) parts.push(u64(vv[i] as bigint), u32(vv[i + 1] as number)); }
     return cat(...parts);
   }
   private decodeConfirmed(r: Reader) {
     try {
-      const approx = r.u8() === 1, n = r.u32(), m = new Map<string, Map<bigint, number>>();
-      for (let i = 0; i < n; i++) { const d = kh(r.bytes(16)), k = r.u32(), vv = new Map<bigint, number>(); for (let j = 0; j < k; j++) vv.set(r.u64(), r.u32()); m.set(d, vv); }
+      const approx = r.u8() === 1, n = r.u32(), m = new Map<string, VV>();
+      for (let i = 0; i < n; i++) { const d = kh(r.bytes(16)), k = r.u32(), vv: VV = []; for (let j = 0; j < k; j++) vvSet(vv, r.u64(), r.u32()); m.set(d, vv.slice()); }
       this.confirmed = m; this.confirmedApprox = approx;
     } catch { this.confirmed.clear(); this.confirmedApprox = true; }
   }
@@ -987,23 +1055,31 @@ export class RoomClient {
     this.ckptTask = async () => {
       if (!this.pendingFetch || running) return; running = true;
       // pendingFetch stays set while the checkpoint docs import, so tail entries stay buffered behind them (C17)
-      try { await run(); } finally { running = false; this.pendingFetch = false; this.o.hooks.flush?.(); }
+      // not imported (no key, download failed): the share before covers_seq is only in it. pendingFetch stays set, so
+      // neither the HWM nor the saved resume point passes covers_seq and tail entries never land on empty docs; the
+      // share detaches, and the next start or rejoin is served plan 2 again (design-gate C23)
+      let ok = false;
+      try { ok = await run(); } catch (err) { if (err instanceof WebAssembly.RuntimeError) return; throw err; } finally { running = false; if (ok) { this.pendingFetch = false; this.o.hooks.flush?.(); } }
+      if (!ok && this.state !== "detached") this.detach("ERR_COMMIT_MISMATCH", "checkpoint not imported: the share cannot be rebuilt without it");
     };
-    const run = async () => {
-      if (this.ckptAuthorRevoked(author, h)) return;                 // the records walk below covers_seq is in now
+    const run = async (): Promise<boolean> => {
+      if (this.ckptAuthorRevoked(author, h)) return false;           // the records walk below covers_seq is in now
       const keys = this.keys(h.epoch);
-      if (!keys) { this.o.hooks.alert("ERR_COMMIT_MISMATCH", "no key for checkpoint epoch"); return; }
+      if (!keys) { this.o.hooks.alert("ERR_COMMIT_MISMATCH", "no key for checkpoint epoch"); return false; }
       const docs = await this.fetchCheckpoint(h, keys);
-      if (!docs) return;
+      if (!docs) return false;
       // a checkpoint doc names no op: its quarantine key is sha256(checkpoint_id || doc_id). A doc that hung or trapped
       // the decoder in an earlier Worker cannot be skipped (the share's state before coversSeq is only in it): detach.
       const keyOf = (docId: Uint8Array) => kh(C.sha256(cat(h.checkpointId, docId)));
-      if (docs.some(([docId]) => this.quarantined.has(keyOf(docId)))) return this.detach("ERR_DECODE_QUARANTINED", "checkpoint doc quarantined: the share cannot be rebuilt without it");
-      this.seedConfirmed(docs, h, keys);
+      if (docs.some(([docId]) => this.quarantined.has(keyOf(docId)))) { this.detach("ERR_DECODE_QUARANTINED", "checkpoint doc quarantined: the share cannot be rebuilt without it"); return false; }
+      this.seedConfirmed(docs, h, keys, keyOf);
       for (const [docId, snap] of docs) {
+        // a doc that did not import leaves the share without its state before covers_seq: a trap goes to the window
+        // (the next Worker finds the doc quarantined and detaches), any other error detaches now (design-gate C12/U2)
         try { await this.o.hooks.apply({ docId, kind: 1, update: snap, capId: null, seq: h.coversSeq, checkpoint: true, catchup: this.state === "catching-up", opHash: keyOf(docId) }); }
-        catch (e) { this.o.hooks.alert("ERR_DECODE_QUARANTINED", `checkpoint doc: ${(e as Error).message}`); }
+        catch (e) { if (e instanceof WebAssembly.RuntimeError) throw e; this.o.hooks.alert("ERR_DECODE_QUARANTINED", `checkpoint doc: ${(e as Error).message}`); return false; }
       }
+      return true;
     };
     // runs at SYNC_DONE, after the Plan 2 records walk (5.6 step 4): keys for h.epoch and revocations are known then
   }
@@ -1017,31 +1093,52 @@ export class RoomClient {
   /** Plan 2 join (reader 4): confirmed_vv at covers_seq from the bundle's snapshot versions (header metadata only, no
    *  import), exact when they reproduce keyed_state_digest; else the author bundled unconfirmed local changes and this
    *  device marks its map approximate */
-  private seedConfirmed(docs: Array<[Uint8Array, Uint8Array]>, h: W.CheckpointHeader, keys: C.EpochKeys) {
-    const m = new Map<string, Map<bigint, number>>();
+  private seedConfirmed(docs: Array<[Uint8Array, Uint8Array]>, h: W.CheckpointHeader, keys: C.EpochKeys, keyOf: (docId: Uint8Array) => string) {
+    const m = new Map<string, VV>();
     for (const [docId, snap] of docs) {
       let have: Map<string, number>;
-      try { have = decodeImportBlobMeta(snap, false).partialEndVersionVector.toJSON() as Map<string, number>; } catch { continue; }
-      const vv = new Map<bigint, number>(); for (const [p, c] of have) if (c > 0) vv.set(BigInt(p), c);
-      if (vv.size) m.set(kh(docId), vv);
+      // a remote header decode: watched under the doc's checkpoint key, a trap rethrown (4.3 item 5, design-gate C14/C15)
+      const read = () => decodeImportBlobMeta(snap, false).partialEndVersionVector.toJSON() as Map<string, number>;
+      try { have = this.o.hooks.watched ? this.o.hooks.watched(keyOf(docId), read) : read(); } catch (err) { if (err instanceof WebAssembly.RuntimeError) throw err; continue; }
+      const vv: VV = []; for (const [p, c] of have) if (c > 0) vvSet(vv, BigInt(p), c);
+      if (vv.length) m.set(kh(docId), vv);
     }
-    for (const [k, vv] of this.confirmed) { const t = m.get(k) ?? new Map<bigint, number>(); for (const [p, c] of vv) if ((t.get(p) ?? 0) < c) t.set(p, c); m.set(k, t); }
-    this.confirmed = m; this.confLog = [];
+    for (const [k, vv] of this.confirmed) { const t = m.get(k) ?? []; for (let i = 0; i < vv.length; i += 2) { const p = vv[i] as bigint, c = vv[i + 1] as number; if (vvGet(t, p) < c) vvSet(t, p, c); } m.set(k, t); }
+    for (const [k, vv] of m) m.set(k, vv.slice());
+    this.confirmed = m; this.confLog = []; this.confFloor = h.coversSeq;
     this.confirmedApprox = !eq(C.keyedStateDigest(keys.K_commit, this.fingerprintAt()), h.keyedStateDigest);
   }
-  private async fetchCheckpoint(h: W.CheckpointHeader, keys: C.EpochKeys): Promise<Array<[Uint8Array, Uint8Array]> | null> {
+  /** The bundle, or null. `out.transient` is set when the relay did not serve it (a status other than 200, or no
+   *  answer): that says nothing about the checkpoint, so an attester sends no verdict (design-gate U4). */
+  private async fetchCheckpoint(h: W.CheckpointHeader, keys: C.EpochKeys, out?: { transient: boolean }): Promise<Array<[Uint8Array, Uint8Array]> | null> {
     const path = `/v1/rooms/${this.roomB64u}/checkpoints/${b64u(h.checkpointId)}`;
-    const res = await this.http("GET", path, new Uint8Array(0));
+    let res: Awaited<ReturnType<RoomClient["http"]>>;
+    try { res = await this.http("GET", path, new Uint8Array(0)); }
+    catch (e) { if (out) out.transient = true; this.o.hooks.alert("ERR_COMMIT_MISMATCH", `checkpoint blob: ${(e as Error).message}`); return null; }
+    if (res.status !== 200 && out) out.transient = true;
     if (res.status !== 200 || BigInt(res.body.length) !== h.blobLen || !eq(C.sha256(res.body), h.blobSha256)) { this.o.hooks.alert("ERR_COMMIT_MISMATCH", `checkpoint blob status ${res.status}`); return null; }
     try { return C.decodeBundle(C.openCheckpointBlob(keys, this.o.roomId, h.checkpointId, res.body)); }
     catch (e) { this.o.hooks.alert("ERR_COMMIT_MISMATCH", `checkpoint blob: ${(e as Error).message}`); return null; }
   }
   async http(method: "GET" | "PUT" | "POST", path: string, body: Uint8Array) {
-    const ts = BigInt(Math.floor(this.o.clock.now() / 1000));
+    // the relay refuses a signature it has seen (over method, path, body hash and the second; ed25519 is deterministic),
+    // and accepts a second within 300 s of its clock. A request for the same path in one second is signed for the next
+    // second instead (no wait: a FakeClock never fires one). A 401 is signed once more a second later: a Worker that
+    // replaced another may ask for the path the last one fetched in the same second (a Plan 2 or resumed attest download)
+    const k = `${method} ${path}`, last = this.signedAt.get(k), now = BigInt(Math.floor(this.o.clock.now() / 1000));
+    const ts = last !== undefined && last >= now ? last + 1n : now;
+    let res = await this.signedHttp(k, method, path, body, ts);
+    if (res.status === 401) res = await this.signedHttp(k, method, path, body, ts + 1n);
+    return res;
+  }
+  private signedHttp(k: string, method: "GET" | "PUT" | "POST", path: string, body: Uint8Array, ts: bigint) {
+    if (this.signedAt.size > 64) for (const [kk, t] of this.signedAt) if (t < ts - 300n) this.signedAt.delete(kk);
+    this.signedAt.set(k, ts);
     const headers = C.signHttp(this.o.me.seed, this.o.me.capId, this.o.me.chain, method, path, body, ts);
     const base = this.o.httpBase ?? this.o.relayUrl.replace(/^ws/, "http");
     return this.o.transport.http({ method, url: base + path, headers: { ...headers, "content-type": "application/octet-stream" }, body: method === "GET" ? undefined : body });
   }
+  private signedAt = new Map<string, bigint>();
   fingerprintAt(seq?: bigint): Uint8Array { return fingerprintOf(seq === undefined ? this.confirmed : this.confirmedAt(seq)); }
   /** ADR-01 trigger, evaluated after every OP_BATCH/OP_FANOUT/ack (E7.2). */
   trigger(): boolean {
@@ -1058,7 +1155,8 @@ export class RoomClient {
     return this.ckptMemo.ok;
   }
   private maybeElect() {
-    if (this.o.me.role < 3 || !this.ckptOk() || this.state !== "live" || this.electT || this.commitInflight || !this.trigger() || !this.o.hooks.snapshotDocs) return;
+    // an approximate confirmed_vv would seal a digest exact peers dispute: leave the commit to them (design-gate U3)
+    if (this.o.me.role < 3 || !this.ckptOk() || this.state !== "live" || this.electT || this.commitInflight || this.confirmedApprox || !this.trigger() || !this.o.hooks.snapshotDocs) return;
     if (this.casLostAt !== null) {   // a lost CAS gets one retry at the same head; new entries reset it
       if (this.head.seq !== this.casLostAt) { this.casLostAt = null; this.casRetried = false; }
       else if (this.casRetried) return;
@@ -1077,7 +1175,7 @@ export class RoomClient {
     this.electT = this.o.clock.setTimeout(() => { this.electT = null; if (this.coversSeq === startCovers) void this.enqueue(async () => { await this.commitCheckpoint(); }); }, delay);
   }
   async commitCheckpoint(): Promise<boolean> {
-    if (this.commitInflight || !this.trigger() || this.state !== "live" || !this.o.hooks.snapshotDocs) return false;
+    if (this.commitInflight || this.confirmedApprox || !this.trigger() || this.state !== "live" || !this.o.hooks.snapshotDocs) return false;
     const keys = this.keys(this.curEpoch); if (!keys) return false;
     this.commitInflight = true;
     try { return await this.commitNow(keys); } finally { if (!this.pendingCommit) this.commitInflight = false; }
@@ -1085,9 +1183,13 @@ export class RoomClient {
   private commitInflight = false; private commitReqId = -1; private casLostAt: bigint | null = null; private casRetried = false;
   private async commitNow(keys: C.EpochKeys): Promise<boolean> {
     const coversSeq = this.head.seq, coversChainHash = this.head.hash;
-    // the fingerprint is taken at coversSeq; snapshots taken after it may hold later ops too (a superset is safe)
-    const fp = this.fingerprintAt();
+    // snapshotDocs drains the engine's import buffer first (live batching, KILL-12): every accepted entry through
+    // coversSeq is confirmed by then. The fingerprint is confirmed_vv at exactly coversSeq, taken after it (entries
+    // that arrived meanwhile are taken back out); the snapshots may hold later ops too (a superset is safe). Read
+    // before the drain, the digest left out buffered entries coversSeq counts and honest attesters disputed (U1).
     const docs = (await this.o.hooks.snapshotDocs!()).sort((a, b) => cmp(a[0], b[0]));
+    if (coversSeq < this.confFloor || this.confirmedApprox) return false;
+    const fp = this.fingerprintAt(coversSeq);
     const ckptId = new Uint8Array(16); this.o.random.fill(ckptId); if (isZero(ckptId)) ckptId.set(C.sha256(cat(coversChainHash, u64(BigInt(this.o.clock.now())))).slice(0, 16));
     const blob = C.sealCheckpointBlob(keys, this.o.roomId, ckptId, C.encodeBundle(docs), (padded) => this.o.hedger.nonce(this.curEpoch, 0x30, padded));
     const blobId = new Uint8Array(16); blobId.set(C.sha256(cat(ckptId, A("blob"))).slice(0, 16));
@@ -1155,31 +1257,84 @@ export class RoomClient {
   }
   private async attestWith(ckptId: Uint8Array, q: W.CheckpointHeader) {
     const keys = this.keys(q.epoch); if (!keys || this.confirmedApprox) return;
-    // entries the engine still holds in its import batch confirm only when it flushes: judge the confirmed state
-    // through covers_seq with them in (KILL-12 live batching)
-    this.o.hooks.flush?.();
-    const docs = await this.fetchCheckpoint(q, keys);
+    // entries the engine still holds in its import batch, or waiting on a cold doc's load, confirm only when they are
+    // imported, and a cold doc's queued updates are guard-checked only now: judge the confirmed state through
+    // covers_seq with all of that done (KILL-12 live batching; design-gate C36, U2 on ea43c53)
+    try { if (this.o.hooks.settle) await this.o.hooks.settle(); else this.o.hooks.flush?.(); }
+    catch (err) { if (err instanceof WebAssembly.RuntimeError) return; throw err; }   // a trap: the window reports it
+    // below the floor confirmed_vv at covers_seq cannot be rebuilt exactly (restart, checkpoint join): no verdict
+    if (this.confirmedApprox || q.coversSeq < this.confFloor) return;
+    const fetched = { transient: false };
+    const docs = await this.fetchCheckpoint(q, keys, fetched);
+    if (!docs && fetched.transient) return;
     const atCovers = this.confirmedAt(q.coversSeq);
     const own = C.keyedStateDigest(keys.K_commit, this.fingerprintAt(q.coversSeq));
-    let ok = !!docs && eq(own, q.keyedStateDigest);
+    let ok = !!docs && eq(own, q.keyedStateDigest), persisted = false;
     if (ok && docs) {
       // every doc this device holds confirmed ops for must be in the bundle at or past its confirmed_vv
       // R1 (ADR-15): each snapshot is imported into a scratch doc (checksum on, mode "snapshot") and its version read
       // from that import; a snapshot that does not decode, or is not a snapshot, is a DISPUTE
       const inBundle = new Map<string, Map<string, number>>();
-      for (const [d, snap] of docs) { const v = scratchSnapshotVV(snap); if (!v) { ok = false; break; } inBundle.set(kh(d), v); }
+      // a trap or a second expiry below replaces the Worker; the attest in progress is kept, so the next Worker sends
+      // the DISPUTE its quarantined snapshot calls for (design-gate C17: the relay never sends this notice again)
+      await this.storeOp(() => this.o.store.put("attest", this.roomB64u, cat(u64(BigInt(Math.floor(this.o.clock.now() / 1000))), W.encodeCkptHeader(q))));
+      persisted = true;
+      // the scratch decode runs under the decode watchdog, keyed by the snapshot's hash (4.3 item 5, design-gate C18):
+      // a snapshot that stalls twice or traps is quarantined, and a quarantined snapshot is a DISPUTE
+      for (const [d, snap] of docs) {
+        const key = kh(C.sha256(snap));
+        let v: Map<string, number> | null = null;
+        if (!this.quarantined.has(key)) {
+          try { v = this.o.hooks.watched ? this.o.hooks.watched(key, () => scratchSnapshotVV(snap)) : scratchSnapshotVV(snap); }
+          catch (err) { if (err instanceof WebAssembly.RuntimeError) return; throw err; }   // the Worker is being replaced
+        }
+        if (!v) { ok = false; break; }
+        inBundle.set(kh(d), v);
+      }
       if (ok) for (const [k, vv] of atCovers) {
-        if (!vv.size) continue;
+        if (!vv.length) continue;
         const have = inBundle.get(k);
         if (!have) { ok = false; break; }
-        for (const [p, c] of vv) if ((have.get(String(p)) ?? 0) < c) ok = false;
+        for (let i = 0; i < vv.length; i += 2) if ((have.get(String(vv[i])) ?? 0) < (vv[i + 1] as number)) ok = false;
         if (!ok) break;
       }
     }
-    const dispute = !ok;
+    this.sendVerdict(ckptId, q, !ok);
+    if (persisted) await this.clearAttestDue();
+  }
+  private sendVerdict(ckptId: Uint8Array, q: W.CheckpointHeader, dispute: boolean) {
     if (dispute) this.stats.disputes++; else this.stats.attests++;
     const sig = C.signAttest(this.o.me.seed, dispute, this.o.roomId, ckptId, q.keyedStateDigest, this.o.me.capId);
     this.send(dispute ? W.FT.CHECKPOINT_DISPUTE : W.FT.CHECKPOINT_ATTEST, W.encodeAttest({ checkpointId: ckptId, digest: q.keyedStateDigest, capId: this.o.me.capId, sig }), q.epoch);
+  }
+  /** an attest a replaced Worker left unfinished (its header was verified when it arrived, then stored) */
+  private attestDue: { q: W.CheckpointHeader; at: bigint } | null = null;
+  private resuming = false;
+  private async clearAttestDue() { this.attestDue = null; await this.storeOp(() => this.o.store.del("attest", this.roomB64u)).catch(() => undefined); }
+  /** Finish an attest whose scratch decode replaced the Worker (design-gate C17). A snapshot of the bundle that is
+   *  quarantined now (a trap, or its second expiry) or does not decode is a DISPUTE (4.3 item 5). When every snapshot
+   *  decodes, nothing is sent: an ATTEST needs confirmed_vv exactly at covers_seq, which a restart does not keep. Each
+   *  decode is watched again, so a first expiry that repeats quarantines the snapshot and the next Worker disputes. */
+  private async resumeAttest() {
+    const { q, at } = this.attestDue!;
+    // the first Worker's download of this bundle was signed at or before `at`: this one is signed for a later second
+    // (the relay refuses a signature it has seen)
+    const path = `/v1/rooms/${this.roomB64u}/checkpoints/${b64u(q.checkpointId)}`;
+    if ((this.signedAt.get(`GET ${path}`) ?? -1n) < at) this.signedAt.set(`GET ${path}`, at);
+    const keys = this.keys(q.epoch);
+    const docs = keys && this.o.me.role >= 3 ? await this.fetchCheckpoint(q, keys, { transient: false }) : null;
+    if (!docs) return this.clearAttestDue();                  // no key or role, or the bundle is gone (superseded)
+    let dispute = false;
+    for (const [, snap] of docs) {
+      const key = kh(C.sha256(snap));
+      if (this.quarantined.has(key)) { dispute = true; break; }
+      let v: Map<string, number> | null;
+      try { v = this.o.hooks.watched ? this.o.hooks.watched(key, () => scratchSnapshotVV(snap)) : scratchSnapshotVV(snap); }
+      catch (err) { if (err instanceof WebAssembly.RuntimeError) return; throw err; }   // the Worker is being replaced
+      if (!v) { dispute = true; break; }
+    }
+    if (dispute) this.sendVerdict(q.checkpointId, q, true);
+    await this.clearAttestDue();
   }
   /** Headers reach clients through SYNC_CHECKPOINT on join; for live attest the hook provides it. */
   headerSource: ((id: Uint8Array) => W.CheckpointHeader | null) | null = null;
@@ -1200,15 +1355,22 @@ export class RoomClient {
 }
 export { hex as hexOf };
 
+/** one doc's confirmed_vv as flat pairs [peer, counter, peer, counter, ...], in insertion order: a Map per doc cost
+ *  ~200 B of JS heap, ~490 KiB on a 2,500-note share (SPEC 4.3 item 4, KILL-05); a doc's writers are few */
+export type VV = Array<bigint | number>;
+function vvGet(v: VV, p: bigint): number { for (let i = 0; i < v.length; i += 2) if (v[i] === p) return v[i + 1] as number; return 0; }
+function vvSet(v: VV, p: bigint, c: number) { for (let i = 0; i < v.length; i += 2) if (v[i] === p) { v[i + 1] = c; return; } v.push(p, c); }
+function vvDel(v: VV, p: bigint) { for (let i = 0; i < v.length; i += 2) if (v[i] === p) { v.splice(i, 2); return; } }
+function vvPairs(v: VV): Array<[bigint, number]> { const o: Array<[bigint, number]> = []; for (let i = 0; i < v.length; i += 2) o.push([v[i] as bigint, v[i + 1] as number]); return o; }
 /** canonical state fingerprint of a confirmed map (doc -> peer -> counter) */
-function fingerprintOf(m: Map<string, Map<bigint, number>>): Uint8Array {
+function fingerprintOf(m: Map<string, VV>): Uint8Array {
   const docs = [...m].sort((a, b) => cmp(unhex(a[0]), unhex(b[0])))
-    .map(([d, vv]) => [unhex(d), [...vv].sort((x, y) => (x[0] < y[0] ? -1 : 1))] as [Uint8Array, Array<[bigint, number]>]);
+    .map(([d, vv]) => [unhex(d), vvPairs(vv).sort((x, y) => (x[0] < y[0] ? -1 : 1))] as [Uint8Array, Array<[bigint, number]>]);
   return C.stateFingerprint(docs);
 }
 /** R1: a bundled snapshot imported into a scratch doc; its oplog version, or null when it is not a whole, decodable
  *  snapshot (checksum on). The scratch doc and its handles are freed before return. */
-function scratchSnapshotVV(snap: Uint8Array): Map<string, number> | null {
+export function scratchSnapshotVV(snap: Uint8Array): Map<string, number> | null {
   try {
     if (guardImportBlob(snap)) return null;
     const meta = decodeImportBlobMeta(snap, true);
@@ -1219,5 +1381,5 @@ function scratchSnapshotVV(snap: Uint8Array): Map<string, number> | null {
       if (st.pending) return null;
       return vvOf(d);
     });
-  } catch { return null; }
+  } catch (err) { if (err instanceof WebAssembly.RuntimeError) throw err; return null; }
 }

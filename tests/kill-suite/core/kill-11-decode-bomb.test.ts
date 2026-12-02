@@ -1,7 +1,8 @@
 // KILL-11 core half (04 section 3, SPEC 12 FM-12 row; SPEC 4.3 item 5, 5.17, 5.19 E3, ADR-16). The guest #key half
 // is BUILD-3's e2e spec; the 50-connection honest-peer p99 is BUILD-2's dos_limits.rs.
 // 1. A decode that hangs inside a real node:worker_threads engine Worker: the UI thread's 300 ms watchdog kills the
-//    thread, quarantines the op hash with the author's cap_id, respawns, and the UI event loop never stalls.
+//    thread and respawns; the op hangs the respawned thread too, so the second expiry quarantines the op hash with the
+//    author's cap_id and respawns again, and the UI event loop never stalls.
 // 2. The yjs#687 bomb on Loro: an authenticated writer sends valid-AEAD 140 B Loro blobs whose varints claim
 //    2^30 (1,073,741,824), each with a correct xxhash32 checksum so the decoder reads past the header. Every one is
 //    quarantined or applied as harmless ops, quickly, with no Worker respawn and no memory blow-up.
@@ -12,7 +13,7 @@ import { monitorEventLoopDelay } from "node:perf_hooks";
 import { LoroDoc } from "loro-crdt";
 import * as W from "../../../packages/core/src/wire/index.js";
 import * as C from "../../../packages/core/src/crypto/index.js";
-import { createWorkerEngine } from "@obsidian-mp/core/worker";
+import { createWorkerEngine, type WorkerHandle } from "@obsidian-mp/core/worker";
 import type { BoundDoc, EngineEvent } from "@obsidian-mp/core";
 import {
   FakeClock, RealClock, MemRelay, MemTransport, MemKeys, MemStore, makePeer, makeWorkerPeer, MemEditor, cryptoRng, nodeWorkerSpawner,
@@ -67,9 +68,17 @@ describe("KILL-11 decoder bomb and frame floods (core)", () => {
     const clock = new RealClock(); const relay = new MemRelay({ now: () => Date.now() });
     const a = makePeer(relay, clock as unknown as FakeClock, 1101, { name: "Alice", random: cryptoRng });
     const MARK = "XHANGX-7f3a";
-    const w = nodeWorkerSpawner({ hangMarker: MARK });
+    const w = nodeWorkerSpawner({ bundled: true, hangMarker: MARK });   // the shipped shape (design-gate U5): no TS loader in the spawn
+    // per Worker generation: when each watched import began (the Worker's "imp") and when the UI thread killed it
+    const imps: Array<{ gen: number; oh: string; t: number }> = [], kills = new Map<number, number>();
+    const spawn = (): WorkerHandle => {
+      const gen = w.spawned() + 1, h = w.spawn();
+      return { post: (m) => h.post(m), terminate: () => { kills.set(gen, Date.now()); h.terminate(); }, onMessage: (cb) => h.onMessage((m) => {
+        const x = m as { k?: string; m?: string; a?: unknown[] }; if (x.k === "e" && x.m === "imp") imps.push({ gen, oh: String(x.a?.[1]), t: Date.now() }); cb(m);
+      }) };
+    };
     const keys = new MemKeys(), store = new MemStore();
-    const bob = createWorkerEngine({ spawn: w.spawn, transport: new MemTransport(relay), keys, store, clock, random: cryptoRng, platform: "desktop", relayUrl: "ws://relay", deviceName: "Bob" });
+    const bob = createWorkerEngine({ spawn, transport: new MemTransport(relay), keys, store, clock, random: cryptoRng, platform: "desktop", relayUrl: "ws://relay", deviceName: "Bob" });
     const bev: EngineEvent[] = []; for (const ev of ["status", "presence", "alert"] as const) bob.on(ev, (x) => bev.push(x));
     try {
       const sa = await a.engine.createShare("n/k11.md", "note");
@@ -98,14 +107,21 @@ describe("KILL-11 decoder bomb and frame floods (core)", () => {
       const hang = await win(`${MARK} `, () => until(() => alertsOf(bev).length > 0, 5000));
       expect(hang.ok).toBe(true);
       const tAlert = hang.ms;
-      expect(await until(() => w.spawned() === 2 && sb.state === "live", 5000)).toBe(true);
+      expect(await until(() => w.spawned() === 3 && sb.state === "live", 5000)).toBe(true);
       console.log(`KILL-11 real Worker: alert after ${tAlert} ms; UI loop during hang: ${hang.ticks} ticks, max gap ${hang.maxGap.toFixed(1)} ms, delay p99 ${hang.p99.toFixed(1)} ms; no-hang window: max gap ${base.maxGap.toFixed(1)} ms, p99 ${base.p99.toFixed(1)} ms`);
 
       const al = alertsOf(bev);
       expect(al.map((x) => x.code)).toEqual(["ERR_DECODE_QUARANTINED"]);
       expect(al[0]!.capIdB64u).toBe(b64u(roomOf(sa).o.me.capId));       // reported with the author's cap_id
-      expect(tAlert).toBeGreaterThanOrEqual(300);
-      expect(tAlert).toBeLessThan(1500);
+      // each of the two generations that hung was killed 300 ms (plus timer and message slack) after its import began;
+      // tAlert also holds the respawn between them, which the harness pays in TypeScript loading a shipped bundle skips
+      const op = /op ([0-9a-f]{16})/.exec(al[0]!.detail ?? "")![1]!;
+      for (const gen of [1, 2]) {
+        const began = imps.filter((x) => x.gen === gen && x.oh.startsWith(op)).at(-1)?.t, killed = kills.get(gen);
+        expect(began !== undefined && killed !== undefined, `gen ${gen}: imp ${began}, kill ${killed}`).toBe(true);
+        expect(killed! - began!).toBeGreaterThanOrEqual(300);
+        expect(killed! - began!).toBeLessThan(1500);
+      }
       // The hang lives on the Worker: the UI loop keeps ticking through it. A decode on the UI thread would show one
       // gap of >= 300 ms and ~0 ticks. Single-window p99 is not asserted: on this shared test thread (Alice, the relay,
       // vitest, GC) one 20 to 50 ms GC pause sets it, with or without a hang (4 runs: no-hang max gap 12 to 50 ms,
@@ -118,7 +134,7 @@ describe("KILL-11 decoder bomb and frame floods (core)", () => {
       type(eb, bb, 17, 17, "!");
       expect(await until(() => ea.text() === `${MARK} plain hello world!`)).toBe(true);
       expect((await sb.read("m/k11.md")).text).toBe("plain hello world!");
-      expect(w.spawned()).toBe(2);
+      expect(w.spawned()).toBe(3);
       expect(alertsOf(bev).length).toBe(1);
     } finally {
       await bob.dispose?.(); await a.engine.dispose?.();
@@ -210,7 +226,7 @@ describe("KILL-11 decoder bomb and frame floods (core)", () => {
     expect(relay.stats.persistedBytes).toBe(persisted1);
 
     // (c) the client decoder refuses every over-cap frame a hostile relay could push (5.1 body caps, ADR-16)
-    for (const t of [W.FT.OP_FANOUT, W.FT.OP_BATCH, W.FT.CAP_CERTS, W.FT.EPOCH_ROTATE, W.FT.OP_DELTA, W.FT.OP_COMMENT, W.FT.ERROR, W.FT.STAMP_PUT]) {
+    for (const t of [W.FT.OP_FANOUT, W.FT.OP_BATCH, W.FT.CAP_CERTS, W.FT.EPOCH_ROTATE, W.FT.OP_DELTA, W.FT.OP_COMMENT, W.FT.ERROR, W.FT.STAMP_PUT, W.FT.STAMP_FANOUT]) {
       expect(() => W.decodeFrame(W.encodeFrame(t, 0, junk)), `type 0x${t.toString(16)}`).toThrow(/type/);
     }
     for (const t of [W.FT.EPHEMERAL, W.FT.AUTH_CHALLENGE, W.FT.OP_ACK, W.FT.SYNC_CHECKPOINT]) expect(() => W.decodeFrame(W.encodeFrame(t, 0, junk))).toThrow(/fixed size/);

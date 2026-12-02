@@ -69,13 +69,26 @@ describe("engine Worker (4.3)", () => {
     expect(a.alerts()).toEqual([]);
   });
 
-  it("decode watchdog: a remote import that hangs past 300 ms kills the Worker, quarantines the op, respawns", async () => {
+  it("decode watchdog: a first hang past 300 ms is a retry: the Worker respawns, the op imports, no alert", async () => {
+    const { clock, b, sb, ea, ba, eb } = await setup();
+    b.ctl.hangNext = 1;
+    type(ea, ba, 0, 0, "SLOW "); await clock.advance(50);
+    expect(b.ctl.spawned()).toBe(1);
+    await clock.advance(2000);
+    expect(b.ctl.spawned()).toBe(2);
+    expect(eb.text()).toBe("SLOW hello world");
+    expect((await sb.read("m/x.md")).text).toBe("SLOW hello world");
+    expect(await b.store.get("quarantine", sb.roomIdB64u)).toBeNull();
+    expect(b.alerts()).toEqual([]);
+  });
+
+  it("decode watchdog: an op that hangs past 300 ms in two Worker generations is quarantined, the Worker respawns", async () => {
     const { clock, b, sb, ea, ba, eb, bb } = await setup();
-    b.ctl.hangNext = true;
+    b.ctl.hangNext = 2;
     type(ea, ba, 0, 0, "POISON "); await clock.advance(50);
     expect(b.ctl.spawned()).toBe(1);
-    await clock.advance(400);
-    expect(b.ctl.spawned()).toBe(2);
+    await clock.advance(2000);
+    expect(b.ctl.spawned()).toBe(3);
     const al = b.events.filter((e) => e.type === "alert").map((e) => (e as { alert: { code: string; capIdB64u?: string } }).alert);
     expect(al.map((x) => x.code)).toEqual(["ERR_DECODE_QUARANTINED"]);
     expect(al[0]!.capIdB64u).toBeTruthy();

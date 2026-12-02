@@ -1,7 +1,7 @@
 // Test peer factory: one engine with memory ports on a shared relay and fake clock.
 import { Gate } from "./gate.js";
 import { createWorkerEngine, memWorker, serveEngine, type WorkerHandle } from "@obsidian-mp/core/worker";
-import { createEngine, type EditorPort, type EngineEvent, type TextDelta, type Engine, type DiskPort } from "@obsidian-mp/core";
+import { createEngine, type EditorPort, type EngineEvent, type TextDelta, type Engine, type DiskPort, type EngineInternals } from "@obsidian-mp/core";
 import { MemKeys, MemStore } from "./memports.js";
 import { MemTransport, type RelayLike } from "./transport.js";
 import { SeededRng } from "./rng.js";
@@ -20,13 +20,13 @@ export class MemEditor implements EditorPort {
   text(): string { return this.doc; }
 }
 export interface Peer { gate?: Gate; engine: Engine; keys: MemKeys; store: MemStore; transport: MemTransport; events: EngineEvent[]; alerts: () => string[] }
-export function makePeer(relay: RelayLike, clock: FakeClock, seed: number, o: { random?: RandomPort; disk?: DiskPort; platform?: "desktop" | "mobile" | "web" | "node"; name?: string; gate?: Gate; keys?: MemKeys; store?: MemStore } = {}): Peer {
+export function makePeer(relay: RelayLike, clock: FakeClock, seed: number, o: { random?: RandomPort; disk?: DiskPort; platform?: "desktop" | "mobile" | "web" | "node"; name?: string; gate?: Gate; keys?: MemKeys; store?: MemStore; internals?: EngineInternals } = {}): Peer {
   const keys = o.keys ?? new MemKeys(), store = o.store ?? new MemStore(), transport = new MemTransport(relay);
   const g = o.gate;
   const engine = createEngine({
     transport: g ? g.port(transport) : transport, keys: g ? g.port(keys) : keys, store: g ? g.port(store) : store, clock: g ? g.clock(clock) : clock,
     random: o.random ?? new SeededRng(seed), platform: o.platform ?? "node", relayUrl: "ws://relay", deviceName: o.name ?? `Peer ${seed}`, disk: g && o.disk ? g.port(o.disk) : o.disk,
-  });
+  }, o.internals);
   const events: EngineEvent[] = [];
   for (const ev of ["status", "presence", "alert"] as const) engine.on(ev, (x) => events.push(x));
   return { gate: g, engine, keys, store, transport, events, alerts: () => events.filter((e) => e.type === "alert").map((e) => (e as { alert: { code: string } }).alert.code) };
@@ -40,12 +40,13 @@ export async function crashPeer(p: Peer, relay: RelayLike, clock: FakeClock, see
   return n;
 }
 
-/** A peer whose engine runs behind the Worker protocol (SPEC 4.3) in an in-thread Worker (memWorker). `hang` freezes
- *  the current Worker at its next remote import: no message from it arrives any more, as with a stuck decode. */
+/** A peer whose engine runs behind the Worker protocol (SPEC 4.3) in an in-thread Worker (memWorker). `ctl.hangNext = n`
+ *  freezes the next n remote imports, each in the Worker generation that runs it: no message from that Worker arrives
+ *  any more, as with a stuck decode. */
 export function makeWorkerPeer(relay: RelayLike, clock: FakeClock, seed: number, o: { disk?: DiskPort; platform?: "desktop" | "mobile" | "web" | "node"; name?: string; keys?: MemKeys; store?: MemStore; recycleBytes?: number } = {}) {
   const keys = o.keys ?? new MemKeys(), store = o.store ?? new MemStore(), transport = new MemTransport(relay);
   let spawned = 0;
-  const ctl = { hangNext: false, spawned: () => spawned };
+  const ctl = { hangNext: 0, spawned: () => spawned };
   const spawn = (): WorkerHandle => {
     spawned++;
     const h = memWorker((ep) => serveEngine(ep, { random: new SeededRng(seed * 31 + spawned) }));
@@ -53,7 +54,7 @@ export function makeWorkerPeer(relay: RelayLike, clock: FakeClock, seed: number,
     return { post: (m) => h.post(m), terminate: () => h.terminate(), onMessage: (cb) => h.onMessage((m) => {
       if (frozen) return;
       const w = m as { k: string; m?: string };
-      if (ctl.hangNext && w.k === "e" && w.m === "imp") { ctl.hangNext = false; frozen = true; cb(m); return; }
+      if (ctl.hangNext > 0 && w.k === "e" && w.m === "imp") { ctl.hangNext--; frozen = true; cb(m); return; }
       cb(m);
     }) };
   };

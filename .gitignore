@@ -6,3 +6,4 @@ target/
 coverage/
 *.tsbuildinfo
 .vitest-cache/
+tests/kill-suite/harness/.bundle/

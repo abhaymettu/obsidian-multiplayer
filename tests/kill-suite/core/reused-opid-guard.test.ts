@@ -105,4 +105,25 @@ describe("reused OpId guard, round 3", () => {
     expect(guardReusedOpIds(live, forged.export({ mode: "update" }))).toMatch(/reused OpId on peer 1/);
     for (const d of [a, live, batched, forged]) d.free();
   });
+  // design-gate C21 (0.2.1): a cold doc queues remote updates unchecked (it has no state to check them against); the
+  // guard runs at hydration. An update reusing an OpId with other content is dropped there and reported (the hot path
+  // quarantines its op), instead of throwing out of get() with the LoroDoc unfreed and the update kept in the queue,
+  // which failed every later read, bind, agent edit and checkpoint of the note.
+  it("a cold doc's queued update that reuses an OpId is dropped at hydration and reported, not left to brick the doc (C21)", async () => {
+    const rejected: Array<[string | null, string]> = [];
+    const docs = new DocSet(11n, { localUpdate() {}, changed() {}, mintPeer: (old) => old + 1000n, rejectRemote: (_id, oh, why) => { rejected.push([oh, why]); } });
+    const snap = new Map<string, Uint8Array>(), pend = new Map<string, Uint8Array[]>();
+    docs.io = { async getSnap(k) { return snap.get(k) ?? null; }, async putSnap(k, v) { snap.set(k, v); }, async getPend(k) { return pend.get(k) ?? null; }, async putPend(k, v) { pend.set(k, v); }, async delPend(k) { pend.delete(k); } };
+    const id = docId(4), x = writer(5n, "aaa"), y = writer(5n, "bbb");
+    const ohX = "aa".repeat(32), ohY = "bb".repeat(32);
+    docs.importRemote(id, x.export({ mode: "update" }), false, ohX);
+    docs.importRemote(id, y.export({ mode: "update" }), false, ohY);
+    expect(docs.isHot(id)).toBe(false);
+    await docs.ensure(id);
+    expect(docs.get(id).getText("body").toString()).toBe("aaa");
+    expect(rejected).toEqual([[ohY, expect.stringMatching(/reused OpId/)]]);
+    expect(docs.get(id).getText("body").toString()).toBe("aaa");   // the next read works too
+    expect((await docs.allSnapshots()).length).toBe(1);
+    x.free(); y.free();
+  });
 });

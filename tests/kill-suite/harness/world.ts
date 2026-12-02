@@ -6,7 +6,7 @@ import * as C from "@obsidian-mp/core/crypto";
 import { FakeClock } from "./clock.js";
 import { MemRelay } from "./mem-relay.js";
 import { makePeer, type Peer } from "./peer.js";
-import { createEngine } from "@obsidian-mp/core";
+import { createEngine, type EngineInternals } from "@obsidian-mp/core";
 import { MemTransport } from "./transport.js";
 import { SeededRng } from "./rng.js";
 import { VirtualFS, type VfsOptions } from "./vfs.js";
@@ -14,7 +14,7 @@ import { VirtualFS, type VfsOptions } from "./vfs.js";
 export interface Device { name: string; peer: Peer; vfs: VirtualFS; share: ShareHandle; root: string; path(rel: string): string; text(rel: string): string | null; offline(): void; online(): Promise<void>; restart(o?: { offline?: boolean; syncScope?: SyncScope | null }): Promise<void>; crash(o?: { offline?: boolean }): Promise<void>; gate: Gate }
 export interface World { clock: FakeClock; relay: MemRelay; dev: Device[]; settle(ms?: number): Promise<void> }
 
-export async function makeWorld(o: { names?: string[]; files?: Record<string, string | Uint8Array>; seed?: number; vfs?: VfsOptions[]; kind?: "folder" | "note"; root?: string; preMount?: Array<Record<string, string | Uint8Array>> } = {}): Promise<World> {
+export async function makeWorld(o: { names?: string[]; files?: Record<string, string | Uint8Array>; seed?: number; vfs?: VfsOptions[]; kind?: "folder" | "note"; root?: string; preMount?: Array<Record<string, string | Uint8Array>>; internals?: Array<EngineInternals | undefined> } = {}): Promise<World> {
   const clock = new FakeClock(); const relay = new MemRelay({ now: () => clock.now() });
   const names = o.names ?? ["Alice", "Bob"];
   const seed = o.seed ?? 1;
@@ -27,7 +27,7 @@ export async function makeWorld(o: { names?: string[]; files?: Record<string, st
     if (i === 0) { if (kind === "note") vfs.offlineWrite(root, o.files?.[""] ?? ""); else for (const [rel, body] of Object.entries(o.files ?? {})) vfs.offlineWrite(`${root}/${rel}`, body); }
     else for (const [rel, body] of Object.entries(o.preMount?.[i] ?? {})) vfs.offlineWrite(`${root}/${rel}`, body);
     const gate = new Gate();
-    const peer = makePeer(relay, clock, seed * 100 + i, { disk: vfs, name: names[i], gate });
+    const peer = makePeer(relay, clock, seed * 100 + i, { disk: vfs, name: names[i], gate, internals: o.internals?.[i] });
     const d: Device = {
       name: names[i], peer, vfs, gate, share: null as unknown as ShareHandle, root,
       path: (rel) => (kind === "note" ? root : `${root}/${rel}`),
@@ -42,7 +42,7 @@ export async function makeWorld(o: { names?: string[]; files?: Record<string, st
     const boot = async (ro: { offline?: boolean; syncScope?: SyncScope | null }) => {
         const transport = new MemTransport(relay); transport.offline = !!ro.offline;
         const g = d.gate = new Gate();
-        const engine = createEngine({ transport: g.port(transport), keys: g.port(d.peer.keys), store: g.port(d.peer.store), clock: g.clock(clock), random: new SeededRng(seed * 100 + i + 7919 * ++boots), platform: "node", relayUrl: "ws://relay", deviceName: names[i], disk: g.port(vfs), syncScope: ro.syncScope ?? null });
+        const engine = createEngine({ transport: g.port(transport), keys: g.port(d.peer.keys), store: g.port(d.peer.store), clock: g.clock(clock), random: new SeededRng(seed * 100 + i + 7919 * ++boots), platform: "node", relayUrl: "ws://relay", deviceName: names[i], disk: g.port(vfs), syncScope: ro.syncScope ?? null }, o.internals?.[i]);
         for (const ev of ["status", "presence", "alert"] as const) engine.on(ev, (x) => d.peer.events.push(x));
         d.peer.engine = engine; d.peer.transport = transport;
         await engine.resume(); await clock.advance(0);

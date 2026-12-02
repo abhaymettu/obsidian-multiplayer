@@ -15,27 +15,34 @@ export interface Scratch {
 }
 
 /** Pre-import blob bounds (loro#1349, loro#793), measured on honest traffic with loro-crdt 1.19.1:
- *  a shared folder's peer count is tens, so 4096 is a 100x margin; changeNum 1,000,000 is the pre-existing
+ *  a doc's peers are its people, agents and devices plus up to ONE_SHOT_BUDGET (5,000, 6.4) one-shot disk peers, so
+ *  16,384 is a 3x margin over that; changeNum 1,000,000 is the pre-existing
  *  absolute cap the room already used. The op-span measurements (round-2 receipts; text, map, list, tree and
  *  delete-heavy shapes re-asserted in fuzz-loro-import) peaked at 28.7 ops/byte (a 10,000-counter repeated-text
- *  snapshot); 64 is a 2.2x margin over that measured maximum. There is no honest bytes-per-change floor: Loro's snapshot encoding
+ *  snapshot); 64 is a 2.2x margin over that measured maximum. Two honest shapes have no ops/byte ceiling at all: a
+ *  delete encodes its whole span in a few bytes (7,000 chars in 100 B, 1,000,000 in about 110 B), and a snapshot
+ *  compresses repetitive text (100,000 "a" in 1,065 B). So the ratio applies only above `minOpsAllowed` (1 Mi ops):
+ *  the loro#1349 bombs claim 2^30. There is no honest bytes-per-change floor: Loro's snapshot encoding
  *  compresses consecutive same-peer changes, so honest snapshots measure 0.36 B/change at 1,000 changes and
  *  0.08 B/change at 5,000, still falling as the snapshot grows (measured for text, list, delete-heavy and map
  *  shapes). The change-count check that survives compression is structural instead: every encoded change
  *  carries at least one counter step, so an honest blob's changeNum never exceeds its op span. Inflating the
  *  count past the span is the loro#1349 shape, and inflating the span with it runs into the ops/byte bound. */
-export const IMPORT_BOUNDS = { maxPeers: 4096, maxChangeNum: 1_000_000, maxOpsPerByte: 64 } as const;
+export const IMPORT_BOUNDS = { maxPeers: 16_384, maxChangeNum: 1_000_000, maxOpsPerByte: 64, minOpsAllowed: 1 << 20 } as const;
+
+const rethrowTrap = (e: unknown) => { if (e instanceof WebAssembly.RuntimeError) throw e; };
 
 /** Metadata check every remote blob passes before doc.import: returns null when the blob may be imported,
- *  else the rejection reason. Never throws (the fuzz relies on it). Covers the loro#1349 shape (a tiny blob
+ *  else the rejection reason. Never throws on bad bytes (the fuzz relies on it); a WASM trap is rethrown. Covers the loro#1349 shape (a tiny blob
  *  whose header claims more changes than its bytes could encode) and version-vector/peer explosions; the
  *  counter-span reuse check needs accepted state and lives in the room's entry validation. */
 export function guardImportBlob(update: Uint8Array): string | null {
   try {
     let m: ReturnType<typeof decodeImportBlobMeta>;
-    try { m = decodeImportBlobMeta(update, false); } catch { return "update metadata undecodable"; }
+    try { m = decodeImportBlobMeta(update, false); } catch (e) { rethrowTrap(e); return "update metadata undecodable"; }
     return guardImportMeta(m, update.length);
-  } catch {
+  } catch (e) {
+    rethrowTrap(e);                 // a WASM trap is never unreadable bytes: it reaches the watched window (C15)
     return "guard decode failure";
   }
 }
@@ -53,7 +60,7 @@ export function guardImportMeta(m: ReturnType<typeof decodeImportBlobMeta>, byte
   const st = m.partialStartVersionVector.toJSON() as Map<string, number>, en = m.partialEndVersionVector.toJSON() as Map<string, number>;
   for (const [p, e] of en) ops += Math.max(0, e - (st.get(p) ?? 0));
   if (m.changeNum > ops) return `changeNum ${m.changeNum} over op span ${ops}`;
-  if (ops > byteLen * IMPORT_BOUNDS.maxOpsPerByte) return `op span ${ops} in ${byteLen} B`;
+  if (ops > Math.max(IMPORT_BOUNDS.minOpsAllowed, byteLen * IMPORT_BOUNDS.maxOpsPerByte)) return `op span ${ops} in ${byteLen} B`;
   return null;
 }
 
@@ -100,6 +107,9 @@ const jsonSpan = (doc: LoroDoc, peer: bigint, counter: number, len: number) => {
   return JSON.stringify(out);
 };
 
+/** A WASM trap poisons the Loro instance: it is never read as "unreadable bytes" here, it reaches the engine's watched
+ *  window, which quarantines the op and replaces the Worker (4.3 item 5, design-gate C19). */
+
 /** loro#793: when an incoming blob overlaps counter spans the accepted doc already holds, the overlapping
  *  changes must be the same changes. Exact redelivery is a byte comparison fast path. Otherwise the incoming
  *  blob is decoded in a throwaway doc, after the size guard. Its causal base is the accepted doc's whole oplog with
@@ -109,7 +119,7 @@ const jsonSpan = (doc: LoroDoc, peer: bigint, counter: number, len: number) => {
  *  that stays pending or is unreadable fails closed: accepting it would let two different operations share one OpId. */
 export function guardReusedOpIds(doc: LoroDoc, update: Uint8Array, decoded?: ReturnType<typeof decodeImportBlobMeta>): string | null {
   let m: ReturnType<typeof decodeImportBlobMeta>;
-  try { m = decoded ?? decodeImportBlobMeta(update, false); } catch { return "update metadata undecodable"; }
+  try { m = decoded ?? decodeImportBlobMeta(update, false); } catch (e) { rethrowTrap(e); return "update metadata undecodable"; }
   const sized = guardImportMeta(m, update.length);
   if (sized) return sized;
   const spans = metaSpans(m);
@@ -126,7 +136,7 @@ export function guardReusedOpIds(doc: LoroDoc, update: Uint8Array, decoded?: Ret
       const again = doc.export({ mode: "updates-in-range", spans: ranges });
       if (sameBytes(again, update)) return null;
     }
-  } catch { /* fall through to the decoded comparison */ }
+  } catch (e) { rethrowTrap(e); /* fall through to the decoded comparison */ }
   const scratch = new LoroDoc();
   try {
     const cut = new Map(spans.map((sp) => [String(sp.peer), sp.from]));
@@ -134,9 +144,9 @@ export function guardReusedOpIds(doc: LoroDoc, update: Uint8Array, decoded?: Ret
     for (const [p, c] of have) { const len = Math.min(c, cut.get(p) ?? c); if (len > 0) base.push({ id: { peer: p as `${number}`, counter: 0 }, len }); }
     if (base.length) {
       try { scratch.import(doc.export({ mode: "updates-in-range", spans: base })); }
-      catch { return `reused OpId overlap on peer ${overlaps[0]!.peer}: causal base unreadable`; }
+      catch (e) { rethrowTrap(e); return `reused OpId overlap on peer ${overlaps[0]!.peer}: causal base unreadable`; }
     }
-    try { scratch.import(update); } catch { return `reused OpId overlap on peer ${overlaps[0]!.peer}: incoming span unreadable`; }
+    try { scratch.import(update); } catch (e) { rethrowTrap(e); return `reused OpId overlap on peer ${overlaps[0]!.peer}: incoming span unreadable`; }
     for (const ov of overlaps) {
       const len = ov.to - ov.from;
       let before: string, incoming: string;
@@ -147,7 +157,7 @@ export function guardReusedOpIds(doc: LoroDoc, update: Uint8Array, decoded?: Ret
         if (JSON.stringify(doc.exportJsonInIdSpan(id)) === JSON.stringify(scratch.exportJsonInIdSpan(id))) continue;
         before = jsonSpan(doc, ov.peer, ov.from, len); incoming = jsonSpan(scratch, ov.peer, ov.from, len);
       }
-      catch { return `reused OpId overlap on peer ${ov.peer}: comparison unreadable`; }
+      catch (e) { rethrowTrap(e); return `reused OpId overlap on peer ${ov.peer}: comparison unreadable`; }
       if (before !== incoming) return `reused OpId on peer ${ov.peer} at counter ${ov.from}`;
     }
     return null;
@@ -166,13 +176,13 @@ export function scratchJudge(base: LoroDoc, updates: Uint8Array[], keep: (i: num
 function readEntry(fork: LoroDoc, u: Uint8Array): Scratch & { pending: boolean } {
   let spans: Scratch["spans"] = [], error = false, pending = false;
   // loro#793 (PKT-2): an entry that reuses held OpIds with other content is an error, on a fork and a shadow alike
-  try { spans = headerSpans(u); if (guardReusedOpIds(fork, u)) error = true; } catch { error = true; }
+  try { spans = headerSpans(u); if (guardReusedOpIds(fork, u)) error = true; } catch (e) { rethrowTrap(e); error = true; }
   const before = fork.oplogVersion().toJSON() as Map<string, number>;   // the VersionVector is adopted with the fork
   let changes: Span[] | null = error ? null : [];
   if (!error) try {
     const st = fork.import(u);
     if (st.pending) { changes = null; pending = true; }
-  } catch { changes = null; error = true; }
+  } catch (e) { rethrowTrap(e); changes = null; error = true; }
   if (changes) {
     for (const sp of spans) {
       let c = Math.max(sp.from, before.get(String(sp.peer)) ?? 0);

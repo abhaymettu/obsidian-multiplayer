@@ -51,9 +51,12 @@ describe("pre-import Loro guard", () => {
   });
 
   it("bounds are measured against honest traffic with margin", () => {
-    // peer cap 4096 is 100x the largest honest vault share foreseen (spec test uses 40); changeNum keeps its
-    // absolute cap and the structural op-span check, since compression leaves no honest byte density floor.
-    expect(IMPORT_BOUNDS.maxPeers).toBe(4096);
+    // peer cap 16,384 is 3x a doc's peers at ONE_SHOT_BUDGET (5,000 one-shot disk peers, 6.4) plus its people and
+    // agents; changeNum keeps its absolute cap and the structural op-span check, since compression leaves no honest
+    // byte density floor. The ops/byte ratio applies above 1 Mi ops (import-bounds-honest: long deletes, repetitive
+    // snapshots).
+    expect(IMPORT_BOUNDS.maxPeers).toBe(16_384);
+    expect(IMPORT_BOUNDS.minOpsAllowed).toBe(1 << 20);
     expect(IMPORT_BOUNDS.maxChangeNum).toBe(1_000_000);
     expect(IMPORT_BOUNDS.maxOpsPerByte).toBe(64);
   });
@@ -94,28 +97,28 @@ describe("pre-import Loro guard", () => {
 
   it("a tiny snapshot whose op span is past the measured bound is rejected before import", () => {
     // C16: bytes can compress a long repeated insertion, so changeNum alone never saw this shape.
-    // A 100,000-counter snapshot is about 1.1 KiB on loro-crdt 1.19.1, far past the bound.
+    // A 2,000,000-counter snapshot is about 16 KB on loro-crdt 1.19.1: past the 1 Mi-op floor and the ratio.
     const d = new LoroDoc(); d.setPeerId(77n);
-    d.getText("body").insert(0, "x".repeat(100_000)); d.commit();
+    d.getText("body").insert(0, "x".repeat(2_000_000)); d.commit();
     const u = d.export({ mode: "snapshot" });
     const m = decodeImportBlobMeta(u, false);
     const st = m.partialStartVersionVector.toJSON() as Map<string, number>, en = m.partialEndVersionVector.toJSON() as Map<string, number>;
     let ops = 0; for (const [p, e] of en) ops += e - (st.get(p) ?? 0);
-    expect(ops).toBe(100_000);
+    expect(ops).toBe(2_000_000);
     expect(ops / u.length).toBeGreaterThan(((IMPORT_BOUNDS as { maxOpsPerByte?: number }).maxOpsPerByte ?? 64));
     expect(guardImportBlob(u)).not.toBeNull();
   });
 
   it("a crafted tiny blob claiming a huge op count is rejected before import", () => {
     // loro#1349 shape, as a real input rather than arithmetic: run-length compression leaves a
-    // 100,000-counter snapshot barely over 1 KiB. Its header really carries that huge end version.
+    // 2,000,000-counter snapshot at about 16 KB. Its header really carries that huge end version.
     const d = new LoroDoc(); d.setPeerId(78n);
-    d.getText("body").insert(0, "x".repeat(100_000)); d.commit();
+    d.getText("body").insert(0, "x".repeat(2_000_000)); d.commit();
     const u = d.export({ mode: "snapshot" });
     const m = decodeImportBlobMeta(u, false);
     expect(m.changeNum).toBe(1);
-    expect((m.partialEndVersionVector.toJSON() as Map<string, number>).get("78")).toBe(100_000);
-    expect(u.length).toBeLessThan(2_000);
+    expect((m.partialEndVersionVector.toJSON() as Map<string, number>).get("78")).toBe(2_000_000);
+    expect(u.length).toBeLessThan(32_000);
     expect(guardImportBlob(u)).toMatch(/op span/);
   });
 

@@ -66,17 +66,23 @@ export interface DocSetHooks {
   /** A quarantined checkpoint snapshot was skipped at hydration (plain 13): the doc's state before covers_seq is only
    *  in it, so the share cannot go on with this doc. */
   lostCheckpoint?(id: DocId, opHashHex: string): void;
+  /** A cold doc's queued update failed the import guard at hydration (design-gate C21): it was dropped, as the hot
+   *  path drops it; the caller quarantines the op (opHashHex null: an entry queued without its op hash). */
+  rejectRemote?(id: DocId, opHashHex: string | null, reason: string): void;
 }
-const isSnapshotBlob = (u: Uint8Array) => { try { return decodeImportBlobMeta(u, false).mode.includes("snapshot"); } catch { return false; } };
-/** A cold doc's pending update: flag byte (bit 0 own, bit 1 an op hash follows), [32-byte op hash], update bytes. */
-export function packPend(update: Uint8Array, own: boolean, opHashHex?: string): Uint8Array {
-  if (!opHashHex || !/^[0-9a-f]{64}$/.test(opHashHex)) return cat(Uint8Array.of(own ? 1 : 0), update);
-  return cat(Uint8Array.of((own ? 1 : 0) | 2), unhex(opHashHex), update);
+const trap = (e: unknown) => { if (e instanceof WebAssembly.RuntimeError) throw e; };
+/** A cold doc's pending update: flag byte (bit 0 own, bit 1 an op hash follows, bit 2 a checkpoint snapshot),
+ *  [32-byte op hash], update bytes. The checkpoint bit is set where the bytes arrive (importSnapshot), so hydration
+ *  never decodes remote bytes outside the watched window to ask (4.3 item 5, design-gate C11). */
+export function packPend(update: Uint8Array, own: boolean, opHashHex?: string, ckpt = false): Uint8Array {
+  const f = (own ? 1 : 0) | (ckpt ? 4 : 0);
+  if (!opHashHex || !/^[0-9a-f]{64}$/.test(opHashHex)) return cat(Uint8Array.of(f), update);
+  return cat(Uint8Array.of(f | 2), unhex(opHashHex), update);
 }
-export function unpackPend(raw: Uint8Array): { own: boolean; oh: string | null; u: Uint8Array } {
-  const f = raw[0] ?? 0;
-  if (f & 2) return { own: (f & 1) === 1, oh: hex(raw.subarray(1, 33)), u: raw.subarray(33) };
-  return { own: (f & 1) === 1, oh: null, u: raw.subarray(1) };
+export function unpackPend(raw: Uint8Array): { own: boolean; oh: string | null; u: Uint8Array; ckpt: boolean } {
+  const f = raw[0] ?? 0, ckpt = (f & 4) === 4;
+  if (f & 2) return { own: (f & 1) === 1, oh: hex(raw.subarray(1, 33)), u: raw.subarray(33), ckpt };
+  return { own: (f & 1) === 1, oh: null, u: raw.subarray(1), ckpt };
 }
 /** Where evicted docs live (StorePort): a snapshot and the remote updates that arrived while the doc was cold. */
 export interface DocStoreIO {
@@ -86,6 +92,8 @@ export interface DocStoreIO {
 /** Hydration caps (SPEC 4.3 item 3, ADR-04): LoRo docs live in WASM, so their count is the WASM memory bound. */
 export const HYDRATION_CAP = { mobile: 3, desktop: 32, web: 8, node: 32 } as const;
 export const SNAPSHOT_CACHE = 32;
+/** store writes in flight during a spill of cold docs' pending updates */
+export const SPILL_PARALLEL = 16;
 /** loro-crdt 1.19.1 keeps 9 to 17 KB inside a doc for every snapshot export that follows new changes, until the doc is
  *  freed (3,000 one-line edits on a 300-line note: 26.3 MiB with a snapshot after each, 0.6 MiB with none). A hot doc
  *  exported by this many persist ticks is rebuilt from its last snapshot (LOAD-01). */
@@ -100,7 +108,8 @@ interface Hot { id: DocId; doc: LoroDoc; undo?: UndoManager; last: number; pins:
  * store holds one. `pend` are remote updates received while cold and not yet in the store; `pendStored` means the
  * store holds earlier ones (`pendLoaded`: they are also at the head of `pend`).
  */
-interface Cold { id: DocId; snap: Uint8Array | null; snapStored: boolean; pend: Uint8Array[]; pendStored: boolean; pendLoaded: boolean; empty: boolean; used: number }
+/** a cold doc, keyed by hex DocId: no id object of its own (2,500 cold docs held ~490 KiB of 16-byte ids, KILL-05) */
+interface Cold { snap: Uint8Array | null; snapStored: boolean; pend: Uint8Array[]; pendStored: boolean; pendLoaded: boolean; empty: boolean; used: number }
 
 export class DocSet {
   docs = new Map<string, Hot>();
@@ -126,7 +135,7 @@ export class DocSet {
   constructor(peer: bigint, hooks: DocSetHooks) { this.peer = peer; this.hooks = hooks; }
   has(id: DocId) { const k = hex(id); return this.docs.has(k) || this.cold.has(k); }
   isHot(id: DocId) { return this.docs.has(hex(id)); }
-  ids(): DocId[] { return [...[...this.docs.values()].map((e) => e.id), ...[...this.cold.values()].map((e) => e.id)]; }
+  ids(): DocId[] { return [...[...this.docs.values()].map((e) => e.id), ...[...this.cold.keys()].map(unhex)]; }
   /** bytes of cold-doc data held in memory (snapshot cache and unspilled updates) */
   heldBytes() { let n = 0; for (const c of this.cold.values()) { n += c.snap?.length ?? 0; for (const u of c.pend) n += u.length; } return n; }
   hotCount() { let n = 0; for (const k of this.docs.keys()) if (!PIN.has(k)) n++; return n; }
@@ -138,12 +147,12 @@ export class DocSet {
     const k = hex(id);
     if (this.docs.has(k)) { this.importRemote(id, snap, true); return; }
     const c = this.cold.get(k);
-    this.cold.set(k, { id, snap, snapStored: true, pend: c && c.pendLoaded ? c.pend : [], pendStored: c?.pendStored ?? false, pendLoaded: c ? c.pendLoaded : true, empty: false, used: ++this.tick });
+    this.cold.set(k, { snap, snapStored: true, pend: c && c.pendLoaded ? c.pend : [], pendStored: c?.pendStored ?? false, pendLoaded: c ? c.pendLoaded : true, empty: false, used: ++this.tick });
     if (c && c.pendStored && !c.pendLoaded) return;   // pending list still in the store: ensure() + get() hydrate it later
     this.get(id); this.stats.hydrations--;
     this.hooks.changed(id, "import");
   }
-  register(id: DocId) { const k = hex(id); if (this.docs.has(k) || this.cold.has(k)) return; if (PIN.has(k) || !this.io) return; this.cold.set(k, { id, snap: null, snapStored: true, pend: [], pendStored: true, pendLoaded: false, empty: false, used: 0 }); }
+  register(id: DocId) { const k = hex(id); if (this.docs.has(k) || this.cold.has(k)) return; if (PIN.has(k) || !this.io) return; this.cold.set(k, { snap: null, snapStored: true, pend: [], pendStored: true, pendLoaded: false, empty: false, used: 0 }); }
   /** True when the doc holds no op at all (materialization gate) without loading it. */
   isEmpty(id: DocId): boolean {
     const k = hex(id); const c = this.cold.get(k);
@@ -166,10 +175,31 @@ export class DocSet {
   private serial<T>(f: () => Promise<T>): Promise<T> { const p = this.ioChain.then(f, f); this.ioChain = p.catch(() => undefined); return p; }
   /** A deferred import of remote bytes: watched and quarantine-checked when the entry names its op; a WASM trap is
    *  rethrown (the instance is poisoned), any other error means bytes the snapshot already holds. */
-  private guarded(oh: string | null, f: () => void, id?: DocId, u?: Uint8Array) {
+  private guarded(oh: string | null, f: () => void, id?: DocId, ckpt = false) {
     const run = () => { try { f(); } catch (e) { if (e instanceof WebAssembly.RuntimeError) throw e; } };
-    if (oh && this.hooks.remoteImport) { if (!this.hooks.remoteImport(oh, run) && id && u && isSnapshotBlob(u)) this.hooks.lostCheckpoint?.(id, oh); }
+    if (oh && this.hooks.remoteImport) { if (!this.hooks.remoteImport(oh, run) && id && ckpt) this.hooks.lostCheckpoint?.(id, oh); }
     else run();
+  }
+  /** One queued update of a cold doc into `doc`, behind the reused-OpId guard. A guarded-out update is dropped, as the
+   *  hot path drops it (design-gate C21): a throw here left the doc unbuildable while the update stayed queued.
+   *  Every drop is reported, from hydration and from allSnapshots alike (design-gate U3 on 93fbc8c: the bundle left the
+   *  update out while confirmed_vv kept it); the report quarantines the op, so a later pass skips it unread. */
+  private pendImport(doc: LoroDoc, id: DocId, oh: string | null, u: Uint8Array, peerCheck = false, ckpt = false) {
+    let bad: string | null = null;
+    this.guarded(oh, () => {
+      // the peer-id collision check of importRemote, deferred to here: no commit to this doc happened while it was cold
+      if (peerCheck && this.hooks.mintPeer) {
+        const me = String(this.peer);
+        let end = 0; try { end = (decodeImportBlobMeta(u, false).partialEndVersionVector.toJSON() as Map<string, number>).get(me) ?? 0; } catch (e) { trap(e); end = 0; }
+        if (end > (vvOf(doc).get(me) ?? 0)) { this.repeer(this.hooks.mintPeer(this.peer)); doc.setPeerId(this.peer); }
+      }
+      // a non-trap import error (a valid header over broken bytes) drops the update and is reported, as the hot path
+      // quarantines it (design-gate C18 on 93fbc8c: swallowed, it stayed in confirmed_vv and a checkpoint hydrated empty)
+      try { bad = guardReusedOpIds(doc, u); if (!bad) doc.import(u); } catch (e) { trap(e); bad = `import failed: ${(e as Error)?.message ?? String(e)}`; }
+    }, id, ckpt);
+    if (!bad) return;
+    if (oh && ckpt) this.hooks.lostCheckpoint?.(id, oh);
+    else this.hooks.rejectRemote?.(id, oh, bad);
   }
   pin(id: DocId) { const e = this.docs.get(hex(id)); if (e) e.pins++; }
   unpin(id: DocId) { const e = this.docs.get(hex(id)); if (e && e.pins > 0) e.pins--; if (e && e.pins === 0) this.trim(); }
@@ -183,21 +213,16 @@ export class DocSet {
     doc.setPeerId(this.peer);
     roots(doc, k);
     if (c) {
-      if (c.snap && !guardImportBlob(c.snap)) doc.import(c.snap);
-      // the peer-id collision check of importRemote, deferred to here: no commit to this doc happened while it was cold
-      for (const raw of c.pend) {
-        const { own, oh, u } = unpackPend(raw);
-        if (!own && this.hooks.mintPeer) {
-          const me = String(this.peer);
-          let end = 0; try { end = (decodeImportBlobMeta(u, false).partialEndVersionVector.toJSON() as Map<string, number>).get(me) ?? 0; } catch { end = 0; }
-          if (end > (vvOf(doc).get(me) ?? 0)) { this.repeer(this.hooks.mintPeer(this.peer)); doc.setPeerId(this.peer); }
+      try {
+        if (c.snap && !guardImportBlob(c.snap)) doc.import(c.snap);
+        for (const raw of c.pend) {
+          const { own, oh, u, ckpt } = unpackPend(raw);
+          // design-gate U2: `own` (a replay of our acked ops) skips only the peer-id check, never the guard; the
+          // check's header decode and the guard's scratch decode run in the watched window (4.3 item 5, C18, C14)
+          this.pendImport(doc, id, oh, u, !own, ckpt);
         }
-        // design-gate U2: `own` (a replay of our acked ops) skips only the peer-id check above, never the guard
-        const bad = guardReusedOpIds(doc, u);
-        if (bad) throw new Error(`remote update rejected: ${bad}`);
-        this.guarded(oh, () => doc.import(u), id, u);
-      }
-      this.cold.delete(k); this.stats.hydrations++;
+      } catch (e) { doc.free(); throw e; }                  // only a WASM trap gets here: the instance is poisoned
+      this.cold.delete(k); this.unverified.delete(k); this.stats.hydrations++;
     }
     const entry: Hot = { id, doc, last: vvOf(doc).get(String(this.peer)) ?? 0, pins: 0, used: ++this.tick };
     this.wire(entry);
@@ -223,7 +248,7 @@ export class DocSet {
     const snap = this.taken(k, e.doc.export({ mode: "snapshot" }));
     const empty = vvOf(e.doc).size === 0;
     e.undo?.free(); dropShadow(e); e.doc.free(); this.docs.delete(k); this.onDrop?.(k);
-    const c: Cold = { id: e.id, snap, snapStored: false, pend: [], pendStored: false, pendLoaded: false, empty, used: ++this.tick };
+    const c: Cold = { snap, snapStored: false, pend: [], pendStored: false, pendLoaded: false, empty, used: ++this.tick };
     this.cold.set(k, c);
     this.stats.evictions++;
     // plain 11: a doc hydrated again and persisted before this write runs has a newer snapshot in the store already
@@ -242,21 +267,26 @@ export class DocSet {
   async spill(): Promise<void> {
     if (!this.io) return;
     await this.serial(async () => {
-      for (const [k, c] of this.cold) {
-        if (!c.pend.length) continue;
+      const one = async (k: string, c: Cold) => {
         const list = c.pendStored && !c.pendLoaded ? [...((await this.io!.getPend(k)) ?? []), ...c.pend] : c.pend;
         const taken = c.pend.length;
         await this.io!.putPend(k, list);
-        if (this.cold.get(k) !== c) continue;
-        c.pend = c.pend.slice(taken); c.pendStored = true; c.pendLoaded = false;
+        if (this.cold.get(k) !== c) return;
+        c.pend = c.pend.length > taken ? c.pend.slice(taken) : []; c.pendStored = true; c.pendLoaded = false;
         if (c.pend.length) { c.pend = [...list, ...c.pend]; c.pendLoaded = true; }
-      }
+      };
+      // SPILL_PARALLEL writes in flight, each doc's own write in order as before: one store round trip at a time (a
+      // Worker-to-UI message each) held 2,500 cold docs' updates in the JS heap for seconds after a cold mount (KILL-05)
+      const work = [...this.cold].filter(([, c]) => c.pend.length);
+      let next = 0;
+      const lane = async () => { while (next < work.length) { const [k, c] = work[next++]!; await one(k, c); } };
+      await Promise.all(Array.from({ length: Math.min(SPILL_PARALLEL, work.length) }, lane));
       this.capCache();
     });
   }
   /** Snapshot bytes of every doc for a checkpoint bundle. Hot docs are exported; a cold doc is never hydrated (the cap
    *  of SPEC 4.3 item 3 holds on a committing device): its snapshot is used as is, or merged with its pending updates
-   *  in a temporary LoroDoc that is freed after export. Cold state is read, never changed. */
+   *  in a temporary LoroDoc that is freed after export. Cold state is read, never changed; a dropped update is reported. */
   async allSnapshots(): Promise<Array<[DocId, Uint8Array]>> {
     const out: Array<[DocId, Uint8Array]> = [];
     for (const id of this.ids()) {
@@ -266,23 +296,39 @@ export class DocSet {
       const s = await this.serial(async () => {
         const c = this.cold.get(k);
         if (!c) { const h = this.docs.get(k); return h ? h.doc.export({ mode: "snapshot" }) : null; }
-        const snap = c.snap ?? (c.snapStored && this.io ? await this.io.getSnap(k) : null);
-        const pend = c.pendStored && !c.pendLoaded && this.io ? [...((await this.io.getPend(k)) ?? []), ...c.pend] : c.pend;
-        if (!pend.length && snap) return snap;
-        const d = new LoroDoc();
-        try {
-          if (snap && !guardImportBlob(snap)) d.import(snap);
-          for (const raw of pend) {
-            const { oh, u } = unpackPend(raw);
-            const bad = guardReusedOpIds(d, u); if (bad) throw new Error(`remote update rejected: ${bad}`);
-            this.guarded(oh, () => d.import(u), id, u);
-          }
-          return d.export({ mode: "snapshot" });
-        } finally { d.free(); }
+        return this.withCold(id, c, (d) => d.export({ mode: "snapshot" }));
       });
       if (s) out.push([id, s]);
     }
     return out;
+  }
+  /** cold docs holding queued remote updates that confirmed_vv counts but no reused-OpId check has seen yet */
+  private unverified = new Set<string>();
+  /** Run every unverified cold doc's queued updates through the reused-OpId guard in a temporary LoroDoc (freed
+   *  after), so confirmed_vv drops what a device with the note open never counted (design-gate C18, C33, U1 on
+   *  ea43c53: Bob, note cold, disputed Alice's honest checkpoint). A checkpoint check awaits it first. Read-only. */
+  async verifyCold(): Promise<void> {
+    for (const k of [...this.unverified]) {
+      await this.serial(async () => {
+        const c = this.cold.get(k); this.unverified.delete(k); if (!c) return;
+        await this.withCold(unhex(k), c, () => null);
+      });
+    }
+  }
+  /** `f` over a cold doc's state (snapshot + queued updates; every drop reported) in a temporary LoroDoc; the bare
+   *  snapshot when nothing is queued. Inside serial(). */
+  private async withCold<T>(id: DocId, c: Cold, f: (d: LoroDoc) => T): Promise<T | Uint8Array | null> {
+    const k = hex(id);
+    const snap = c.snap ?? (c.snapStored && this.io ? await this.io.getSnap(k) : null);
+    const pend = c.pendStored && !c.pendLoaded && this.io ? [...((await this.io.getPend(k)) ?? []), ...c.pend] : c.pend;
+    this.unverified.delete(k);
+    if (!pend.length) return snap;
+    const d = new LoroDoc();
+    try {
+      if (snap && !guardImportBlob(snap)) d.import(snap);
+      for (const raw of pend) { const { oh, u, ckpt } = unpackPend(raw); this.pendImport(d, id, oh, u, false, ckpt); }
+      return f(d);
+    } finally { d.free(); }
   }
   private localImport = false;
   /** Import an update made locally on a fork (disk ingest, repair, re-delete, agent edit) and send it: parts <= UPDATE_MAX (B18). */
@@ -390,12 +436,12 @@ export class DocSet {
    *  change notice follows after the watched import has returned. A bound doc keeps the subscribed import. */
   importSnapshot(id: DocId, snap: Uint8Array, keyHex?: string): boolean {
     const k = hex(id), e = this.docs.get(k);
-    if (!e || e.pins > 0 || e.undo) return this.importRemote(id, snap, false, keyHex);
+    if (!e || e.pins > 0 || e.undo) return this.importRemote(id, snap, false, keyHex, undefined, undefined, true);
     const old = e.doc; old.commit();
     const fresh = new LoroDoc(); fresh.setPeerId(this.peer);
     if (vvOf(old).size > 0) fresh.import(old.export({ mode: "snapshot" }));
     e.unsub?.(); e.unsub = undefined; e.doc = fresh; dropShadow(e); this.onDrop?.(k);
-    try { return this.importRemote(id, snap, false, keyHex); }
+    try { return this.importRemote(id, snap, false, keyHex, undefined, undefined, true); }
     finally {
       roots(fresh, k);
       this.wire(e);
@@ -419,11 +465,11 @@ export class DocSet {
     queueMicrotask(() => this.hooks.changed(id, "import"));
     return true;
   }
-  importRemote(id: DocId, update: Uint8Array, own = false, opHashHex?: string, endVV?: Map<string, number>, meta?: ReturnType<typeof decodeImportBlobMeta>) {
+  importRemote(id: DocId, update: Uint8Array, own = false, opHashHex?: string, endVV?: Map<string, number>, meta?: ReturnType<typeof decodeImportBlobMeta>, ckpt = false) {
     const k = hex(id);
     const isNew = !this.docs.has(k) && !this.cold.has(k);
     // a doc first seen from remote starts cold: nothing reads it until disk, an editor or an agent asks (ADR-04)
-    if (isNew && !PIN.has(k) && this.io) this.cold.set(k, { id, snap: null, snapStored: false, pend: [], pendStored: false, pendLoaded: false, empty: true, used: ++this.tick });
+    if (isNew && !PIN.has(k) && this.io) this.cold.set(k, { snap: null, snapStored: false, pend: [], pendStored: false, pendLoaded: false, empty: true, used: ++this.tick });
     const c = this.cold.get(k);
     if (c) {
       // a cold doc imports nothing: bound the bytes by their header, keep them (flag byte: own) for hydration
@@ -432,14 +478,15 @@ export class DocSet {
         const bad = guardImportMeta(m, update.length);
         if (bad) throw new Error(`remote update rejected: ${bad}`);
       }
-      c.pend.push(packPend(update, own, opHashHex)); c.empty = false; c.used = ++this.tick;
+      c.pend.push(packPend(update, own, opHashHex, ckpt)); c.empty = false; c.used = ++this.tick;
+      if (opHashHex && !ckpt) this.unverified.add(k);         // counted in confirmed_vv already: checked by verifyCold
       this.hooks.changed(id, "import");
       return false;
     }
     const me = String(this.peer);
     let end = 0, mine = false;
     if (!own && this.hooks.mintPeer) {
-      try { const m = endVV ?? (decodeImportBlobMeta(update, false).partialEndVersionVector.toJSON() as Map<string, number>); mine = m.has(me); end = m.get(me) ?? 0; } catch { end = 0; }
+      try { const m = endVV ?? (decodeImportBlobMeta(update, false).partialEndVersionVector.toJSON() as Map<string, number>); mine = m.has(me); end = m.get(me) ?? 0; } catch (e) { trap(e); end = 0; }
     }
     const doc = this.get(id);
     const before = vvOf(doc).get(me) ?? 0;

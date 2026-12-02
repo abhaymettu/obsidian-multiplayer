@@ -8,7 +8,7 @@ Right-click a note or folder, choose **Share live...**, copy the link. People wi
 
 ## Status
 
-Version 0.2.1. Early, and these are its current limits.
+Version 0.2.2. Early, and these are its current limits.
 
 | Area | State today |
 |---|---|

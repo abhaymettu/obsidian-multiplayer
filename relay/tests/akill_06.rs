@@ -93,6 +93,8 @@ async fn fanout_live_and_stalled_inside_budget() {
     assert_eq!(severed, n_stalled, "stalled sockets severed before {n_ops} frames");
     assert!(peak <= 384 * 1024, "VmHWM {} MiB > 384 MiB", peak / 1024);
     assert_eq!(hp.limited, 0);
+    // The pump stops at an op unacked for 3 s; the percentiles of the acks before it would still pass.
+    assert!(!hp.closed, "honest room stopped after {} acks: an op went unacked for 3 s ({:?})", hp.acked, hp.other);
     // Durable-commit floor: every honest ack waits one WAL fsync, and the fan-out room's 1 MiB commits
     // grow the dirty-WAL volume each fsync must push on this box. 60 ms is the regression bar here, not
     // the spec target; the light-load tests keep 25.

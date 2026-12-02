@@ -9,6 +9,7 @@ import { createEngine, type EngineInternals } from "../engine.js";
 import type { SyncScope } from "../sync-scope.js";
 import { diffAlgo1 } from "../disk/algo1.js";
 import { wasmMemoryBytes } from "./wasm-probe.js";
+import { warmLoro } from "../doc/warm.js";
 import { Rpc, type Endpoint } from "./rpc.js";
 
 export interface WorkerLocal { transport?: TransportPort; store?: StorePort; keys?: KeyPort; random?: RandomPort; clock?: ClockPort; /** test probes run inside the Worker (PB K-case) */ internals?: Pick<EngineInternals, "onScratch"> }
@@ -183,6 +184,7 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
   const pushSnaps = () => { const v = snaps(); const j = JSON.stringify(v, (_k, x: unknown) => (typeof x === "bigint" ? `${x}n` : x)); if (j !== lastSnap) { lastSnap = j; rpc.emit("snap", v); } };
   const poll = () => { pushSnaps(); clock.setTimeout(poll, 250); };
   let memMax = 0;
+  const impAt = new Map<string, number>(); let impMaxMs = 0, warmMs = 0;
   const checkMemory = () => { const b = wasmMemoryBytes(); if (b !== null) memMax = Math.max(memMax, b); if (cfg && b !== null && b > cfg.recycleBytes) rpc.emit("recycle", b); };
 
   // ---------- bound editors (4.3 item 2: the UI thread keeps the CM6 view, the Worker keeps the doc) ----------
@@ -213,6 +215,7 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
     return {
       async init(c: WorkerInit) {
         cfg = c;
+        { const t0 = performance.now(); warmLoro(); warmMs = performance.now() - t0; }   // 4.3 item 5: Loro's WASM compiles here, outside every watched import
         const disk: DiskPort | undefined = c.disk ? {
           list: (p) => rpc.call("disk.list", p), read: (p) => rpc.call("disk.read", p), process: (p, h, n) => rpc.call("disk.process", p, h, n),
           rename: (a, b) => rpc.call("disk.rename", a, b), trash: (p) => rpc.call("disk.trash", p),
@@ -220,7 +223,11 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
           caseInsensitive: c.disk.caseInsensitive, normInsensitive: c.disk.normInsensitive, illegalChars: new RegExp(c.disk.illegal, c.disk.illegalFlags),
           ...(c.disk.exists ? { exists: (p: string) => rpc.call("disk.exists", p) as Promise<boolean> } : {}),
         } : undefined;
-        x.onImport = (phase, room, oh, cap) => { rpc.emit(phase === 0 ? "imp" : "impEnd", room, oh, cap); if (phase === 1) checkMemory(); };
+        x.onImport = (phase, room, oh, cap) => {
+          if (phase === 0) impAt.set(oh, performance.now());
+          else { const t = impAt.get(oh); impAt.delete(oh); if (t !== undefined) impMaxMs = Math.max(impMaxMs, performance.now() - t); }
+          rpc.emit(phase === 0 ? "imp" : "impEnd", room, oh, cap); if (phase === 1) checkMemory();
+        };
         x.onTrap = (room, oh, cap) => rpc.emit("trap", room, oh, cap);
         x.onEvict = () => checkMemory();
         if (c.noBatch) x.noBatch = true;
@@ -315,7 +322,7 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
       "b.unbind": (bid: number) => { const b = binds.get(bid); binds.delete(bid); b?.inner.unbind(); },
       memory: () => wasmMemoryBytes(),
       /** WASM bytes now and the most seen at any check point (import, eviction, 1,000 commits), and doc counts */
-      stats: () => { checkMemory(); return { mem: wasmMemoryBytes(), memMax, docs: x.docStats?.() ?? null }; },
+      stats: () => { checkMemory(); return { mem: wasmMemoryBytes(), memMax, impMaxMs, warmMs, docs: x.docStats?.() ?? null }; },
     };
   }
   const canOf = (b: Bind): [boolean, boolean] => {

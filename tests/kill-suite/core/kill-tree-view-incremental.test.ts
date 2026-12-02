@@ -6,10 +6,9 @@
 import { describe, expect, it } from "vitest";
 import { makeWorld } from "../harness/index.js";
 
-type View = { files: Array<{ rel: string; id: Uint8Array }>; folders: Map<string, string>; nodes: Map<string, string>; byId: Map<string, string> };
+type View = { files: Array<{ rel: string; did: string }>; folders: Map<string, string>; nodes: Map<string, string>; byId: Map<string, string> };
 type Inner = { view(): View; viewCache: unknown; mirror: unknown };
-const hexOf = (u: Uint8Array) => [...u].map((b) => b.toString(16).padStart(2, "0")).join("");
-const shape = (v: View) => ({ files: v.files.map((f) => `${f.rel} ${hexOf(f.id)}`).sort(), folders: [...v.folders].map(([p, id]) => `${p} ${id}`).sort(), nodes: [...v.nodes].map(([d, n]) => `${d} ${n}`).sort(), byId: [...v.byId].map(([d, p]) => `${d} ${p}`).sort() });
+const shape = (v: View) => ({ files: v.files.map((f) => `${f.rel} ${f.did}`).sort(), folders: [...v.folders].map(([p, id]) => `${p} ${id}`).sort(), nodes: [...v.nodes].map(([d, n]) => `${d} ${n}`).sort(), byId: [...v.byId].map(([d, p]) => `${d} ${p}`).sort() });
 function rng(seed: number) { let a = seed >>> 0; return () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 
 describe("KILL tree view incremental (P0-8 item 7)", () => {

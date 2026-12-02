@@ -1,6 +1,7 @@
 // SPEC 4.3 item 5 with 4.4 catch-up batching: a decode that hangs inside a catch-up importBatch names no single op.
 // The watchdog kills the Worker, the engine respawns it with batching off, the one-by-one replay hangs on the bad op,
-// which is quarantined alone; every honest op of the batch lands. One alert, three Worker generations.
+// which is quarantined alone at its second expiry (the first is a retry); every honest op of the batch lands. One
+// alert, four Worker generations.
 // The respawned Worker rebinds the editor while catch-up runs, so the ops can land in the doc's cold pending list and
 // decode at hydration: that deferred import runs under the same watchdog and skips quarantined ops.
 import { describe, expect, it } from "vitest";
@@ -39,12 +40,12 @@ describe("hang inside a catch-up batch", () => {
       type(ea, ba, ea.doc.length, ea.doc.length, `${MARK}\n`);
       await sleep(200);
       t.offline = false;
-      expect(await until(() => eb.text() === honest && w.spawned() === 3 && sb.state === "live", 20000), `text ${JSON.stringify(eb.text().slice(-40))}, spawned ${w.spawned()}, alerts ${JSON.stringify(alertsOf(bev))}`).toBe(true);
+      expect(await until(() => eb.text() === honest && w.spawned() === 4 && sb.state === "live", 20000), `text ${JSON.stringify(eb.text().slice(-40))}, spawned ${w.spawned()}, alerts ${JSON.stringify(alertsOf(bev))}`).toBe(true);
       await sleep(400);
       expect(eb.text()).toBe(honest);
       expect(alertsOf(bev).map((x) => x.code)).toEqual(["ERR_DECODE_QUARANTINED"]);
       expect((await store.get("quarantine", sb.roomIdB64u))!.length).toBe(32);
-      expect(w.spawned()).toBe(3);
+      expect(w.spawned()).toBe(4);
     } finally {
       await bob.dispose?.(); await a.engine.dispose?.();
       for (const th of w.threads) await th.terminate();

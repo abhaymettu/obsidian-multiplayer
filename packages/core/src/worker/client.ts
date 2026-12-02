@@ -1,9 +1,10 @@
 // UI-thread side of the engine Worker (SPEC 4.3): an Engine with the 4.1 shape whose docs live in a Worker.
 // 1. The Worker starts on the first createShare/mountShare (or resume() with persisted shares), never at load.
 // 2. Every port the Worker lacks is served here: disk, editor, keys, store, transport, clock.
-// 5. Decode watchdog: each remote import is announced by the Worker; one that has not finished after 300 ms (or
-//    traps) gets the Worker killed and respawned, its op hash quarantined in StorePort before the respawn (the new
-//    Worker loads the quarantine and never re-applies it) and an alert with its cap_id.
+// 5. Decode watchdog: each remote import is announced by the Worker; one that has not finished after 300 ms gets the
+//    Worker killed and respawned, and the respawned Worker imports it again. A second expiry on the same op (or a
+//    trap) quarantines its op hash in StorePort before the respawn (the new Worker loads the quarantine and never
+//    re-applies it) and fires an alert with its cap_id.
 // 4. Recycle: when the Worker reports Loro memory over the threshold it persists, is terminated and starts fresh,
 //    rehydrating only what the bound editors need.
 import type {
@@ -17,7 +18,9 @@ import { cat, unhex, utf8 } from "../util/bytes.js";
 export const DECODE_WATCHDOG_MS = 300;
 export const RECYCLE_BYTES = { mobile: 24 * 1024 * 1024, desktop: 512 * 1024 * 1024 } as const;
 
-export interface WorkerStats { mem: number | null; memMax: number; docs: { hot: number; cold: number; maxHot: number; hydrations: number; evictions: number; heldBytes: number } | null }
+/** `impMaxMs`: the longest watched remote import in this Worker generation, timed inside the Worker; `warmMs`: the
+ *  init warm-up that compiles Loro's import paths before any watched import (SPEC 4.3 item 5) */
+export interface WorkerStats { mem: number | null; memMax: number; impMaxMs: number; warmMs: number; docs: { hot: number; cold: number; maxHot: number; hydrations: number; evictions: number; heldBytes: number } | null }
 export interface WorkerEngineOptions extends EngineOptions {
   /** start a Worker running serveEngine (worker_threads in Node, `new Worker(blobUrl)` in the plugin) */
   spawn: () => WorkerHandle;
@@ -77,11 +80,18 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
     for (let i = 0; i + 32 <= cur.length; i += 32) if (cur.subarray(i, i + 32).every((b, j) => b === h[j])) return;
     await o.store.put("quarantine", room, cat(cur, h)).catch(async () => { await o.store.reopen(); await o.store.put("quarantine", room, cat(cur, h)); });
   }
-  async function restartAfterFault(g: Gen, room: string, opHash: string, cap: string | undefined, why: string) {
+  // ops whose import outlived the watchdog once (4.3 item 5): a second expiry quarantines. An impEnd does not clear one:
+  // the respawned Worker may first only queue the op on a cold doc (a quick watched step) and stall on it at hydration
+  const stalled = new Map<string, string | undefined>();   // op hash -> the cap_id its first expiry named
+  async function restartAfterFault(g: Gen, room: string, opHash: string, cap: string | undefined, why: string, timeout = false) {
     if (g.dead) return;
     kill(g);
     // a catch-up batch names no single op: respawn with batching off; the one-by-one replay finds and quarantines it
     if (opHash === "batch") { noBatch = true; if (!disposed) await start().then(() => gen?.rpc.call("resume")).catch(() => undefined); return; }
+    // a first expiry is a retry: a Worker starved of CPU looks the same as a stuck decode from here, and a quarantine
+    // is permanent. The respawned Worker imports the op again; a decode that is really stuck expires a second time.
+    if (timeout && !stalled.has(opHash)) { stalled.set(opHash, cap); if (!disposed) await start().then(() => gen?.rpc.call("resume")).catch(() => undefined); return; }
+    cap ??= stalled.get(opHash); stalled.delete(opHash);   // a cold doc's deferred import names no cap_id
     await quarantine(room, opHash);
     emit({ type: "alert", alert: { code: "ERR_DECODE_QUARANTINED", roomIdB64u: room, capIdB64u: cap, detail: `${why}; op ${opHash.slice(0, 16)} quarantined, engine worker respawned` } });
     if (!disposed) await start().then(() => gen?.rpc.call("resume")).catch(() => undefined);
@@ -123,7 +133,7 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
           // On expiry, give messages already queued one turn first: a busy UI thread runs due timers before the
           // Worker's queued impEnd (Node runs timers before the poll phase), which would quarantine an honest op.
           g.imp.set(oh, o.clock.setTimeout(() => {
-            g.imp.set(oh, o.clock.setTimeout(() => { if (g.imp.delete(oh)) void restartAfterFault(g, room, oh, cap, `remote import did not finish in ${watchdogMs} ms`); }, 0));
+            g.imp.set(oh, o.clock.setTimeout(() => { if (g.imp.delete(oh)) void restartAfterFault(g, room, oh, cap, `remote import did not finish in ${watchdogMs} ms, twice`, true); }, 0));
           }, watchdogMs));
         },
         impEnd: (_room: string, oh: string) => { const t = g.imp.get(oh); if (t !== undefined) { o.clock.clearTimeout(t); g.imp.delete(oh); } },

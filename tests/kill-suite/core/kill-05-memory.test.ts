@@ -6,7 +6,7 @@
 // - Wire: the compacted encrypted snapshot of the 10 KB note is <= 256 KiB (ADR-03 as raised by the driver 2026-11-30 01:45 from 128 KiB: Loro 1.19.1 full snapshot measured 139 KiB, sealed 140 KiB); no shallow snapshot (ADR-02).
 // Null arm: the hydration cap off (-1) hydrates every doc at mount.
 import { describe, expect, it } from "vitest";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { LoroDoc } from "loro-crdt";
 import * as C from "../../../packages/core/src/crypto/index.js";
@@ -48,7 +48,7 @@ describe("KILL-05 mobile memory ceiling (core)", () => {
   it("2,500-note folder + 50,000-edit note on a mobile Worker: lazy mount, WASM <= 32 MiB, <= 8 MiB after recycle, <= 3 hydrated, compacted note <= 256 KiB", async () => {
     const clock = new RealClock(); const relay = new MemRelay({ now: () => Date.now() });
     const a = makePeer(relay, clock as unknown as FakeClock, 501, { name: "Alice", random: cryptoRng, platform: "desktop" });
-    const w = nodeWorkerSpawner();
+    const w = nodeWorkerSpawner({ bundled: true });            // the shipped shape: one bundled script, no TS loader
     const bob = createWorkerEngine({ spawn: w.spawn, transport: new MemTransport(relay), keys: new MemKeys(), store: new MemStore(), clock, random: cryptoRng, platform: "mobile", relayUrl: "ws://relay", deviceName: "Bob" });
     const w2 = nodeWorkerSpawner();
     const carol = createWorkerEngine({ spawn: w2.spawn, transport: new MemTransport(relay), keys: new MemKeys(), store: new MemStore(), clock, random: cryptoRng, platform: "mobile", relayUrl: "ws://relay", deviceName: "Carol", hydrationCap: -1 });
@@ -80,7 +80,9 @@ describe("KILL-05 mobile memory ceiling (core)", () => {
       await tiny.agentEdit("n/tiny.md", [], { newText: "tiny" }, "direct");
       await bob.mountShare(await tiny.makeLink(3), "m/tiny.md");
       await sleep(1500);
-      const heap0 = await w.heap();
+      const heap0 = await w.heap(); const spaces0 = w.spaces();
+      const snapDir = process.env.K05_SNAP;                       // diagnosis: heap snapshots before and after the mount
+      if (snapDir) await w.snapshot(join(snapDir, "k05-heap0.heapsnapshot"));
 
       const T0 = Date.now(); const phaseS: Record<string, number> = {}; log.phaseS = phaseS; const ph = (k: string) => { phaseS[k] = Math.round((Date.now() - T0) / 1000); console.log("phase", k, Date.now() - T0, "ms"); };
       // ---- fault 1: cold-mount the 2,500-file folder in mobile mode ----
@@ -90,10 +92,12 @@ describe("KILL-05 mobile memory ceiling (core)", () => {
       expect(await until(() => { if (Date.now() - lastLog > 5000) { lastLog = Date.now(); console.log("mount", Date.now() - t1, "ms files", sb.files().length, sb.state); } return sb.files().length === N_FILES + 1 && sb.state === "live"; }, 180000)).toBe(true);
       await sleep(2500);                                          // persist debounce: pending updates spill to StorePort
       const s1 = (await bob.stats())!;
-      const heap1 = await w.heap();
+      const heap1 = await w.heap(); const spaces1 = w.spaces();
+      if (snapDir) await w.snapshot(join(snapDir, "k05-heap1.heapsnapshot"));
       log.mountMs = Date.now() - t1;
-      log.mount = { hydrated: s1.docs!.hot, cold: s1.docs!.cold, hydrations: s1.docs!.hydrations, heapDeltaMiB: +((heap1 - heap0) / MiB).toFixed(2), heldKiB: Math.round(s1.docs!.heldBytes / 1024), wasmMiB: +((s1.mem ?? 0) / MiB).toFixed(2), wasmMaxMiB: +(s1.memMax / MiB).toFixed(2) };
+      log.mount = { hydrated: s1.docs!.hot, cold: s1.docs!.cold, hydrations: s1.docs!.hydrations, heapDeltaMiB: +((heap1 - heap0) / MiB).toFixed(2), heldKiB: Math.round(s1.docs!.heldBytes / 1024), wasmMiB: +((s1.mem ?? 0) / MiB).toFixed(2), wasmMaxMiB: +(s1.memMax / MiB).toFixed(2), spaceDeltaKiB: Object.fromEntries(Object.keys(spaces1).map((k) => [k, Math.round(((spaces1[k] ?? 0) - (spaces0[k] ?? 0)) / 1024)]).filter(([, v]) => v !== 0)) };
       memMax.push(s1.memMax);
+      if (snapDir) writeFileSync(join(snapDir, "mount.json"), JSON.stringify(log.mount));
       expect(s1.docs!.hot).toBe(0);                               // 0 doc bodies hydrated (the tiny share's note is cold too)
       expect(s1.docs!.hydrations).toBe(0);
       expect(heap1 - heap0).toBeLessThanOrEqual(4 * MiB);
@@ -108,6 +112,7 @@ describe("KILL-05 mobile memory ceiling (core)", () => {
       for (let i = 0; i < 500; i++) { const at = Math.floor(r() * (ea.text().length + 1)); type(ea, ba, at, at, WORDS[i % WORDS.length]! + " "); if (i % 50 === 49) await sleep(5); }
       expect(await until(() => eb.text() === ea.text(), 60000)).toBe(true);
       const s2 = (await bob.stats())!; memMax.push(s2.memMax);
+      log.heavy = { warmMs: +s2.warmMs.toFixed(1), impMaxMs: +s2.impMaxMs.toFixed(1) };   // SPEC 4.3 item 5 margin under 300 ms
       ph("heavy-synced");
       const room = inner(sa).room;
       const ckpt = await room.commitCheckpoint();

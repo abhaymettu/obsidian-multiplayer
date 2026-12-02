@@ -24,7 +24,7 @@ describe("quarantined checkpoint snapshot at hydration (plain 13)", () => {
     };
     const ds = new DocSet(7n, hooks); ds.io = memIO(); ds.cap = 4;
     ds.register(id);
-    await ds.io.putPend([...id].map((x) => x.toString(16).padStart(2, "0")).join(""), [packPend(snap, false, ck), packPend(tail, false, op)]);
+    await ds.io.putPend([...id].map((x) => x.toString(16).padStart(2, "0")).join(""), [packPend(snap, false, ck, true), packPend(tail, false, op)]);
     await ds.ensure(id); ds.get(id);
     expect(lost).toEqual([ck]);
   });

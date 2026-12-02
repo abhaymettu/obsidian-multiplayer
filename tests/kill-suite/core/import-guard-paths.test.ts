@@ -1,6 +1,6 @@
 // C15: every remote import path applies the pre-import guard before Loro decodes or merges attacker bytes.
-// The crafted input is a real compressed 100,000-op snapshot: small enough to carry in one entry, past the
-// measured ops-per-byte bound, so an unguarded path imports it and a guarded path rejects it.
+// The crafted input is a real compressed 2,000,000-op snapshot (about 16 KB): small enough to carry in one entry, past
+// the 1 Mi-op floor and the measured ops-per-byte bound (125 ops/B), so an unguarded path imports it and a guarded path rejects it.
 import { describe, expect, it } from "vitest";
 import { LoroDoc } from "loro-crdt";
 import { DocSet } from "../../../packages/core/src/doc/docs.js";
@@ -12,10 +12,10 @@ import { FakeClock, MemRelay, makePeer } from "../harness/index.js";
 
 function hugeSnapshot(): Uint8Array {
   const d = new LoroDoc(); d.setPeerId(78n);
-  d.getText("body").insert(0, "x".repeat(100_000)); d.commit();
+  d.getText("body").insert(0, "x".repeat(2_000_000)); d.commit();
   const u = d.export({ mode: "snapshot" });
   d.free();
-  expect(u.length).toBeLessThan(2_000);
+  expect(u.length).toBeLessThan(32_000);
   return u;
 }
 function docId(n: number): Uint8Array { const b = zeros(16); b[15] = n; return b; }

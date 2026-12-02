@@ -308,7 +308,8 @@ export class MemRelay {
       if (!achain) { this.error(c, ERR.CAP_DENIED, "unknown author cap", f.requestId); return; }
       authorLeaf = W.decodeCapCert(achain[0]);
       if (!eq(authorLeaf.capId, op.capId) || authorLeaf.role < need) { this.error(c, ERR.CAP_DENIED, "author role", f.requestId); return; }
-      if (room.revoked.has(key(op.capId))) { this.error(c, ERR.REVOKED, "author revoked", f.requestId); return; }
+      // every cert of the author's chain, as relay/src/room.rs check_chain_current: a leaf whose issuing ADMIN is revoked is void
+      if (achain.some((cb) => room.revoked.has(key(W.decodeCapCert(cb).capId)))) { this.error(c, ERR.REVOKED, "author revoked", f.requestId); return; }
     }
     if (!C.checkParents(op.parents)) { this.error(c, ERR.BAD_FRAME, "parents", f.requestId); return; }
     this.refill(c); if (c.opTokens < 1) { this.error(c, ERR.RATE, "rate", f.requestId); return; }

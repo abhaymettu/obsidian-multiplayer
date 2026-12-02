@@ -40,7 +40,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      # Test data on tmpfs: the timed relay tests (AKILL-05/06, LOAD-01, DoS) measure the relay, not the
+      # runner's disk, whose fsync of a 221 B commit took 0.3 to 2 s on shared runners (10 of 10 full
+      # suites green on tmpfs, every commit under 20 ms). Durability keeps its own tests (kill_powercut).
       - run: cargo test --manifest-path relay/Cargo.toml
+        env:
+          TMPDIR: /dev/shm
   e2e:
     runs-on: ubuntu-latest
     steps:
