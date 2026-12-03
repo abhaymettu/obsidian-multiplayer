@@ -12,6 +12,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } fr
 import { join } from "node:path";
 import { ARTIFACTS, openFile } from "./fixtures/obsidian";
 import { NodePeer } from "./fixtures/peer";
+import { gotoGuest } from "./fixtures/guest-scene";
 
 const RELAY = process.env.OBMP_LIVE_RELAY ?? "https://mp-relay.abhaymettu.com";
 const SHARE = "https://mp-share.abhaymettu.com";
@@ -109,11 +110,11 @@ test("@guest @webkit live prod: single-use Editor link claims its box, edits con
     const gp = await c1.newPage();
     const w = watch(gp);
     const boxes: Array<[string, number]> = [];
-    gp.on("response", (r) => { if (r.url().includes("/v1/box/")) boxes.push([r.request().method(), r.status()]); });
-    await gp.goto(link);
+    gp.on("response", (r) => { if (r.url().includes("/v1/box/") && r.request().method() !== "OPTIONS") boxes.push([r.request().method(), r.status()]); });
+    await gotoGuest(gp, link);
     await expect(gp.locator(".g-status")).toHaveText("Live", { timeout: 20_000 });
     await expect(gp.locator(".cm-content")).toContainText("OBMP live prod smoke test");
-    expect(boxes).toEqual([["GET", 200]]);
+    expect(boxes).toEqual([["POST", 200]]);   // 0.2.4 nonce claim
 
     await gp.locator(".cm-content").click();
     await gp.keyboard.press("ControlOrMeta+End");
@@ -150,11 +151,11 @@ test("@guest @webkit live prod: single-use Editor link claims its box, edits con
     const g2 = await c2.newPage();
     const w2 = watch(g2);
     const boxes2: Array<[string, number]> = [];
-    g2.on("response", (r) => { if (r.url().includes("/v1/box/")) boxes2.push([r.request().method(), r.status()]); });
-    await g2.goto(link);
-    await expect(g2.locator(".g-message-text")).toHaveText("Could not open this link", { timeout: 20_000 });
+    g2.on("response", (r) => { if (r.url().includes("/v1/box/") && r.request().method() !== "OPTIONS") boxes2.push([r.request().method(), r.status()]); });
+    await gotoGuest(g2, link);
+    await expect(g2.locator(".g-message-text")).toHaveText("This link was already used. Ask for a new one.", { timeout: 20_000 });
     await expect(g2.locator(".cm-content")).toHaveCount(0);
-    expect(boxes2).toEqual([["GET", 404]]);
+    expect(boxes2).toEqual([["POST", 404]]);
     await g2.screenshot({ path: join(OUT, `editor-spent-${browserName}.png`) });
 
     receipt({ flow: "editor-single-use", browserName, room: share.roomIdB64u.slice(0, 8), boxes, boxes2, guestToHostMs, hostToGuestMs, sockets: w.sockets.length, closed: w.closed, socketLog: w.socketLog, errors: w.errors, spentErrors: w2.errors });
@@ -230,7 +231,7 @@ test("@obsidian live prod: Obsidian with the published plugin shares a note, a C
   try {
     const gp = await ctx.newPage();
     const w = watch(gp);
-    await gp.goto(link.replace("#", "?obmp-test#"));
+    await gotoGuest(gp, link.replace("#", "?obmp-test#"));
     await expect(gp.locator(".g-status")).toHaveText("Live", { timeout: 20_000 });
     await expect(gp.locator(".cm-content")).toContainText("Synthetic note for the 0.2.3 launch check.");
     await gp.locator(".cm-content").click();
@@ -281,7 +282,7 @@ test("@obsidian live prod: Obsidian with the published plugin shares a note, a C
     await gp.screenshot({ path: join(OUT, "obsidian-guest-chromium.png") });
     writeFileSync(join(OUT, "obsidian-disk.md"), readFileSync(join(ob.vault, PATH), "utf8"));
     receipt({ flow: "obsidian-roundtrip", manifest, relayUrl, obsidianSeesGuestCaretFirst: obsidianFirst, room: room.slice(0, 8), guestToObsidianMs, obsidianToGuestMs, diskMs, sockets: w.sockets.length, closed: w.closed, errors: w.errors });
-    expect(manifest).toBe("0.2.3");
+    expect(manifest).toBe(JSON.parse(readFileSync(join(import.meta.dirname, "../../../manifest.json"), "utf8")).version);   // the release under test
     expect(w.errors).toEqual([]);
     expect(w.sockets.length).toBe(1);
     expect(guestToObsidianMs).toBeLessThan(2_000);
@@ -323,7 +324,7 @@ test("@obsidian live prod: a guest that closes its tab or navigates away takes i
         try {
           const gp = await ctx.newPage();
           const w = watch(gp);
-          await gp.goto(link.replace("#", "?obmp-test#"));
+          await gotoGuest(gp, link.replace("#", "?obmp-test#"));
           await expect(gp.locator(".g-status")).toHaveText("Live", { timeout: 30_000 });
           await gp.locator(".cm-content").click();
           await gp.keyboard.press("ControlOrMeta+End");
@@ -388,7 +389,7 @@ test("@obsidian live prod: split view on the shared note types once, and a Readi
   try {
     const gp = await ctx.newPage();
     const w = watch(gp);
-    await gp.goto(link.replace("#", "?obmp-test#"));
+    await gotoGuest(gp, link.replace("#", "?obmp-test#"));
     await expect(gp.locator(".g-status")).toHaveText("Live", { timeout: 30_000 });
     const guestText = () => gp.evaluate(() => (window as any).__obmpTest.text() as string);
     await gp.locator(".cm-content").click();
@@ -470,7 +471,7 @@ for (const role of [1, 3] as const) {
       const w = watch(gp);
       const open = () => w.sockets.length - w.closed;
       await gp.addInitScript(() => { addEventListener("pageshow", (e) => { (window as any).__shows = [...((window as any).__shows ?? []), (e as PageTransitionEvent).persisted]; }); });
-      await gp.goto(await share.makeLink(role));
+      await gotoGuest(gp, await share.makeLink(role));
       await expect(gp.locator(".g-status")).toHaveText("Live", { timeout: 30_000 });
       const rounds: Array<Record<string, unknown>> = [];
       for (let i = 0; i < 2; i++) {
@@ -489,7 +490,9 @@ for (const role of [1, 3] as const) {
       }
       await gp.screenshot({ path: join(OUT, `bfcache-${role === 1 ? "view" : "editor"}-${browserName}.png`) });
       receipt({ flow: "bfcache", browserName, role, room: share.roomIdB64u.slice(0, 8), rounds, sockets: w.sockets.length, closed: w.closed, errors: w.errors });
-      for (const r of rounds) { expect(r.live).toBe(true); expect(r.current).toBe(true); expect(r.openSockets).toBeLessThanOrEqual(1); }
+      // A fresh load (no bfcache restore, Chromium here) unloads the old document and its socket; Playwright reports no
+      // close for it, so the one-socket bound applies to restored pages only.
+      for (const r of rounds) { expect(r.live).toBe(true); expect(r.current).toBe(true); if (r.bfcacheRestore) expect(r.openSockets).toBeLessThanOrEqual(1); }
     } finally {
       await ctx.close();
       await h.close();
@@ -510,7 +513,7 @@ test("@webkit live prod: phone viewport, typing on the last line keeps the caret
   try {
     const gp = await ctx.newPage();
     const w = watch(gp);
-    await gp.goto(await share.makeLink(3));
+    await gotoGuest(gp, await share.makeLink(3));
     await expect(gp.locator(".g-status")).toHaveText("Live", { timeout: 30_000 });
     await expect(gp.locator(".cm-content")).toContainText("Line 60 of a long synthetic note.");
     await gp.locator(".cm-content").tap();
