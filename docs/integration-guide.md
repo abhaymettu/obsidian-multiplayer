@@ -21,9 +21,9 @@ Every command and JSON shape below was run against `obmp-agent` 0.1.0. Outputs a
 ## Architecture
 
 ```
-Layer 2   CLI · MCP server · mount daemon         packages/agent-peer/src/{cli,mcp,mount.ts}
+Layer 2   CLI · MCP server · mount daemon         obmp-agent/src/{cli,mcp,mount.ts}
           AgentSession: mode, pause, protected paths, read-first, leases, governor
-Layer 1   SyncBackend                              packages/agent-peer/src/backend/types.ts
+Layer 1   SyncBackend                              obmp-agent/src/backend/types.ts
           ├─ ObreSyncBackend    live share over the blind relay (packages/core engine)
           └─ NativeVaultBackend a plain vault folder another sync layer keeps in step
 ```
@@ -51,8 +51,9 @@ Native is the bridge to the rest of the Obsidian world. A vault kept in step by 
 ### Embedding the seam
 
 ```ts
-import { NativeVaultBackend, AgentSession, McpServer } from "@obsidian-mp/agent";
-import type { SyncBackend } from "@obsidian-mp/agent/backend";
+// from a checkout of github.com/abhaymettu/obmp-agent
+import { NativeVaultBackend, AgentSession, McpServer } from "./obmp-agent/src/index.ts";
+import type { SyncBackend } from "./obmp-agent/src/backend/types.ts";
 ```
 
 To put agents on another sync layer, implement `SyncBackend` (`identity`, `policy`, `list`, `read`, `write`, `propose`, `move`, `trash`, `restore`, `history`, `watch`, `awaitDurable`, `claim`, `renewClaim`, `releaseClaim`, `close`) and report honest `caps`. `AgentSession` reads `caps` and degrades: claims become `authority: "local"` or `"eventual"` instead of `"sequenced"`, and the focus guard turns off without presence.
@@ -60,8 +61,8 @@ To put agents on another sync layer, implement `SyncBackend` (`identity`, `polic
 ## Install and keys
 
 ```sh
-npm install -g obmp-agent            # Node 22+; global WebSocket and recursive fs.watch are required
-npx -y obmp-agent help               # one-off, no global install
+npm install -g github:abhaymettu/obmp-agent    # Node 24.22+ or 26.11+; global WebSocket and recursive fs.watch are required
+npx -y github:abhaymettu/obmp-agent help       # one-off, no global install
 ```
 
 The package is JavaScript plus `loro-crdt`'s WebAssembly build. No native modules, no `node-gyp`.
@@ -484,7 +485,7 @@ Relay settings: `PORT` (8787), `OBRE1_PUBLIC_ORIGIN` (extra CORS origin for a se
 ### Agents in a container
 
 ```sh
-docker build -f packages/agent-peer/Dockerfile -t obmp-agent .    # after node packages/agent-peer/scripts/build.mjs
+docker build -t obmp-agent .    # in a checkout of github.com/abhaymettu/obmp-agent
 docker run --rm -i -v "$HOME/.obmp/agents/claude.key":/run/secrets/obmp_key:ro obmp-agent mcp
 ```
 

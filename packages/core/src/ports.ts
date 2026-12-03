@@ -15,7 +15,7 @@ export interface Socket {                  // one WebSocket, binary frames only
   onMessage(cb: (frame: Uint8Array) => void): void; onClose(cb: (code: number) => void): void;
   readonly open: boolean;
 }
-export interface PresenceIn { anchor: number; head: number; following?: string }       // UTF-16 offsets in the bound doc
+export interface PresenceIn { anchor: number; head: number; following?: string; noCaret?: boolean }   // UTF-16 offsets in the bound doc; noCaret: listed, no caret drawn (flags bit 2)
 export type FileSyncState = "CLEAN" | "BEHIND" | "SETTLING" | "HOLD" | "INGEST" | "FLUSH" | "DRAFT" | "DETACHED";   // 6.2
 export type Alert = { code: string; roomIdB64u: string; path?: string; capIdB64u?: string; detail: string };   // code from 5.16
 export type EngineEvent =
@@ -104,17 +104,22 @@ export interface EngineOptions {
 }
 export interface Engine {
   createShare(rootPath: string, kind: "note" | "folder"): Promise<ShareHandle>;
-  mountShare(invite: Invite, rootPath: string): Promise<ShareHandle>;      // member invite or link fragment
+  /** member invite or link fragment. `claimNonce` (16 bytes): the nonce a single-use link is claimed with; a caller
+   *  that keeps it (Web Guest sessionStorage) mounts again with it for 10 min after a join that failed past the claim */
+  mountShare(invite: Invite, rootPath: string, o?: { claimNonce?: Uint8Array }): Promise<ShareHandle>;
   shares(): ShareHandle[]; suspend(o?: { drainMs?: number }): Promise<void>; resume(): Promise<void>; dispose(): Promise<void>;
   /** P0-5: Sync's settings changed (turned on or off, a folder excluded): every share re-applies dual-channel mode */
   setSyncScope?(s: SyncScope | null): Promise<void>;
   /** Web Guest "Your name" after joining: presence carries the new name; single-use links forbid a remount */
   setName?(name: string, initials?: string): void;
+  /** Web Guest hidden, pagehide or beforeunload: every share sends a presence leave (ttl 0) at once, past the rate
+   *  bucket; the socket stays; resume() announces the caret again */
+  leave?(): void;
   on(ev: "status" | "presence" | "alert" | "policy" | "op", cb: (x: EngineEvent) => void): () => void;
 }
 export interface ShareHandle {
   roomIdB64u: string; role: Role; state: "live" | "catching-up" | "offline" | "detached";
-  makeLink(role: 1 | 3): Promise<string>;  // returns https://mp-share.abhaymettu.com/r/<room>#v1.<...>
+  makeLink(role: 1 | 3, origin?: string): Promise<string>;  // returns <origin, default SHARE_ORIGIN>/r/<room>#v1.<...>
   invite(memberKxPub: Uint8Array, memberSignPub: Uint8Array, role: Role): Promise<Invite>;
   revoke(capId: Uint8Array): Promise<void>;                         // EPOCH_ROTATE
   bind(path: string, editor: EditorPort): Promise<BoundDoc>;        // CM6 attach
@@ -128,7 +133,7 @@ export interface ShareHandle {
   rotate(): Promise<void>;                 // EPOCH_ROTATE with n_revoked = 0
   rejoin(): Promise<void>;                 // leave DETACHED (5.6 step 6): drop relay state, keep LoroDocs and outbox
   // agent drive additions
-  makeAgentKey(o: { name: string; slug: string; role?: 1 | 3; expiresInS?: number; mode?: AgentMode }): Promise<AgentKey>;   // mint, register, wait OP_ACK
+  makeAgentKey(o: { name: string; slug: string; role?: 1 | 3; expiresInS?: number; mode?: AgentMode; origin?: string }): Promise<AgentKey>;   // mint, register, wait OP_ACK; key on `origin` (default SHARE_ORIGIN)
   revokeMany(capIds: Uint8Array[]): Promise<void>;          // one EPOCH_ROTATE (AINV-09)
   policy(): PolicyView;                                     // "policy" fires when it changes
   setPolicy(c: PolicyChange): Promise<void>;                // resolves on OP_ACK
@@ -142,6 +147,8 @@ export interface ShareHandle {
   proposalText?(path: string, pidHex: string): string | undefined;   // = proposals(path)[i].text
   listVersions?(path: string): Promise<VersionInfo[]>;               // sequenced entries of a file, oldest first
   ownCertExpiry?(): number;                                          // this device's leaf cert expiry (unix s), 0: none
+  renewedCaps?(): string[];                                          // caps (b64u) the ADMIN renewed (claimed Edit links)
+  renewedLink?(invite: Invite): Invite;                              // an opened link of this share with this device's current (renewed) chain
   ownCapIdB64u?(): string;                                           // this device's cap id (presence slot settling)
   awaitDurable?(docIds?: DocId[]): Promise<DurablePoint>;            // awaitAck, then the chain point of those changes
   authorship?(path: string, from?: number, to?: number): Promise<AuthorRun[]>;   // who wrote each character (C42)
@@ -156,4 +163,4 @@ export interface ShareHandle {
 }
 export interface BoundDoc { local(tr: TextDelta[]): void; undo(): boolean; redo(): boolean; presence(p: PresenceIn): void; unbind(): void }
 
-export { createEngine, type EngineInternals } from "./engine.js";
+export { claimLink, createEngine, type EngineInternals } from "./engine.js";

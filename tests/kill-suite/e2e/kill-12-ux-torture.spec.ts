@@ -7,6 +7,7 @@ import type { Page } from "@playwright/test";
 import { openFile } from "./fixtures/obsidian";
 import { startRelay, freePort, type RelayHandle } from "./fixtures/relay";
 import { startGuestServer, type GuestServer } from "./fixtures/guest-server";
+import { gotoGuest } from "./fixtures/guest-scene";
 import { NodePeer } from "./fixtures/peer";
 import { startSwarm } from "./fixtures/swarm";
 
@@ -317,7 +318,7 @@ ptest.describe("guest lifecycle", () => {
           if (!dead.has(id)) void s.close();
         });
       });
-      await page.goto(link);
+      await gotoGuest(page, link);
       await pexpect(page.locator(".g-status")).toHaveText("Live", { timeout: 20_000 });
       await page.locator(".cm-content").click();
       await page.keyboard.type("x");

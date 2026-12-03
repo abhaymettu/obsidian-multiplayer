@@ -12,7 +12,7 @@ test("agents in one room get distinct shapes up to 8, same on every device", () 
   assert.equal(new Set(a).size, 8);
   settleAgentShapes(ids); // order of the policy list does not matter
   assert.deepEqual(ids.map(presenceIndex), a);
-  assert.equal(badgeText({ capIdB64u: ids[0]!, name: "Claude", initials: "", agent: true }), "AI Claude");
+  assert.equal(badgeText({ capIdB64u: ids[0]!, name: "Claude", initials: "", agent: true }), "[AI: Claude]");
 });
 
 test("a person never shares an agent's colour and shape (AI Claude vs AM Abhay), people probe around agents", () => {

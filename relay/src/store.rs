@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS attests(room_id BLOB, ckpt_id BLOB, cap_id BLOB, kind
 CREATE TABLE IF NOT EXISTS caps(room_id BLOB, cap_id BLOB, chain BLOB NOT NULL, first_seq INTEGER, PRIMARY KEY(room_id, cap_id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS stamps(room_id BLOB, device_tag BLOB, file_tag BLOB, slot INTEGER, record BLOB, PRIMARY KEY(room_id, device_tag, file_tag, slot)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS blobs(room_id BLOB, blob_id BLOB, size INTEGER, created_ms INTEGER, PRIMARY KEY(room_id, blob_id));
-CREATE TABLE IF NOT EXISTS boxes(lookup BLOB PRIMARY KEY, room_id BLOB NOT NULL, body BLOB NOT NULL, created_ms INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS boxes(lookup BLOB PRIMARY KEY, room_id BLOB NOT NULL, body BLOB NOT NULL, created_ms INTEGER NOT NULL, claim_nonce BLOB, claimed_ms INTEGER) WITHOUT ROWID;
 ";
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -30,21 +30,28 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     Ok(c)
 }
 
-/// E-A2 columns on `caps` (a live database made before them gains them; SQLite has no ADD COLUMN IF NOT EXISTS).
+fn columns(c: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+    let mut st = c.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+    rows.collect()
+}
+
+/// Columns added after a table's first release (a live database made before them gains them; SQLite has no
+/// ADD COLUMN IF NOT EXISTS): E-A2 `caps.is_agent`, `caps.sponsor`; P1-7 `boxes.claim_nonce`, `boxes.claimed_ms`.
 fn migrate(c: &Connection) -> rusqlite::Result<()> {
-    let mut have = vec![];
-    {
-        let mut st = c.prepare("PRAGMA table_info(caps)")?;
-        let rows = st.query_map([], |r| r.get::<_, String>(1))?;
-        for r in rows {
-            have.push(r?);
-        }
-    }
+    let have = columns(c, "caps")?;
     if !have.iter().any(|n| n == "is_agent") {
         c.execute_batch("ALTER TABLE caps ADD COLUMN is_agent INTEGER NOT NULL DEFAULT 0")?;
     }
     if !have.iter().any(|n| n == "sponsor") {
         c.execute_batch("ALTER TABLE caps ADD COLUMN sponsor BLOB")?;
+    }
+    let have = columns(c, "boxes")?;
+    if !have.iter().any(|n| n == "claim_nonce") {
+        c.execute_batch("ALTER TABLE boxes ADD COLUMN claim_nonce BLOB")?;
+    }
+    if !have.iter().any(|n| n == "claimed_ms") {
+        c.execute_batch("ALTER TABLE boxes ADD COLUMN claimed_ms INTEGER")?;
     }
     Ok(())
 }
@@ -280,6 +287,12 @@ pub fn put_cap(c: &Connection, room_id: &[u8], cap_id: &[u8], chain: &[u8], firs
     Ok(())
 }
 
+/// P0-5: the renewed chain of a claimed Edit link replaces the stored one (the caller checked `sig::renews`).
+pub fn renew_cap(c: &Connection, room_id: &[u8], cap_id: &[u8], chain: &[u8]) -> rusqlite::Result<()> {
+    c.execute("UPDATE caps SET chain=?3 WHERE room_id=?1 AND cap_id=?2", params![room_id, cap_id, chain])?;
+    Ok(())
+}
+
 pub fn cap_chain(c: &Connection, room_id: &[u8], cap_id: &[u8]) -> rusqlite::Result<Option<Vec<u8>>> {
     c.query_row("SELECT chain FROM caps WHERE room_id=?1 AND cap_id=?2", params![room_id, cap_id], |r| r.get(0)).optional()
 }
@@ -329,10 +342,11 @@ pub fn box_put(c: &Connection, lookup: &[u8], room_id: &[u8], body: &[u8], now_m
     Ok(n == 1)
 }
 
-/// B5 claim: the read and the burn are one transaction, so two concurrent claims cannot both succeed.
+/// B5 claim by GET (0.2.3 clients): the read and the burn are one transaction, so two concurrent claims cannot both
+/// succeed. A box already claimed by nonce is spent for this path.
 pub fn box_claim(c: &mut Connection, lookup: &[u8]) -> rusqlite::Result<Option<Vec<u8>>> {
     let tx = c.transaction()?;
-    let body: Option<Vec<u8>> = tx.query_row("SELECT body FROM boxes WHERE lookup=?1", params![lookup], |r| r.get(0)).optional()?;
+    let body: Option<Vec<u8>> = tx.query_row("SELECT body FROM boxes WHERE lookup=?1 AND claim_nonce IS NULL", params![lookup], |r| r.get(0)).optional()?;
     if body.is_some() {
         tx.execute("DELETE FROM boxes WHERE lookup=?1", params![lookup])?;
     }
@@ -340,7 +354,32 @@ pub fn box_claim(c: &mut Connection, lookup: &[u8]) -> rusqlite::Result<Option<V
     Ok(body)
 }
 
-/// Delete unclaimed boxes older than the link lifetime; returns how many rows went away.
-pub fn boxes_expire(c: &Connection, room_id: &[u8], before_ms: u64) -> rusqlite::Result<usize> {
-    c.execute("DELETE FROM boxes WHERE room_id=?1 AND created_ms<?2", params![room_id, before_ms as i64])
+/// How long a box claimed by nonce stays readable to that nonce (P1-7).
+pub const BOX_CLAIM_MS: u64 = 10 * 60 * 1000;
+
+/// P1-7 claim by nonce, one transaction: an unclaimed box is claimed for `nonce` and returned; a box claimed for the
+/// same nonce less than BOX_CLAIM_MS ago is returned again; anything else is None.
+pub fn box_claim_nonce(c: &mut Connection, lookup: &[u8], nonce: &[u8], now_ms: u64) -> rusqlite::Result<Option<Vec<u8>>> {
+    let tx = c.transaction()?;
+    let row: Option<(Vec<u8>, Option<Vec<u8>>, Option<i64>)> =
+        tx.query_row("SELECT body, claim_nonce, claimed_ms FROM boxes WHERE lookup=?1", params![lookup], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    let out = match row {
+        Some((body, None, _)) => {
+            tx.execute("UPDATE boxes SET claim_nonce=?2, claimed_ms=?3 WHERE lookup=?1", params![lookup, nonce, now_ms as i64])?;
+            Some(body)
+        }
+        Some((body, Some(n), Some(at))) if n == nonce && now_ms < at as u64 + BOX_CLAIM_MS => Some(body),
+        _ => None,
+    };
+    tx.commit()?;
+    Ok(out)
+}
+
+/// Delete unclaimed boxes created before `before_ms` (the link lifetime) and nonce-claimed boxes claimed before
+/// `claimed_before_ms` (their window is over); returns how many rows went away.
+pub fn boxes_expire(c: &Connection, room_id: &[u8], before_ms: u64, claimed_before_ms: u64) -> rusqlite::Result<usize> {
+    c.execute(
+        "DELETE FROM boxes WHERE room_id=?1 AND (created_ms<?2 OR (claimed_ms IS NOT NULL AND claimed_ms<?3))",
+        params![room_id, before_ms as i64, claimed_before_ms as i64],
+    )
 }

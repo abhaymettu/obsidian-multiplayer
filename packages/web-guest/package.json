@@ -1,13 +1,13 @@
 {
   "name": "@obsidian-mp/web-guest",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit -p . && vite build && node scripts/sri.mjs",
     "dev": "vite",
     "typecheck": "tsc --noEmit -p .",
-    "test": "node -e \"process.exit(0)\""
+    "test": "vitest run --root . test"
   },
   "dependencies": {
     "@codemirror/commands": "6.11.2",
@@ -19,6 +19,7 @@
     "@lezer/highlight": "1.2.5",
     "@noble/hashes": "2.4.0",
     "@obsidian-mp/core": "workspace:*",
+    "crelt": "1.0.7",
     "loro-crdt": "1.19.1"
   },
   "devDependencies": {

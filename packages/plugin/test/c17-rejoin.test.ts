@@ -18,3 +18,9 @@ test("live share or unknown room: no Rejoin", () => {
   assert.deepEqual(reasonActions({ handle: () => ({ state: "live", rejoin: async () => undefined }) }, "r"), []);
   assert.deepEqual(reasonActions({ handle: () => undefined }, "r"), []);
 });
+
+test("a deleted room or an unsupported relay version: no Rejoin (the same refusal would come back)", () => {
+  const h = { state: "detached" as const, rejoin: async () => undefined };
+  for (const code of ["ROOM_NOT_FOUND", "UNSUPPORTED_VERSION", "REVOKED", "KEY_REJECTED"])
+    assert.deepEqual(reasonActions({ handle: () => h, alerts: [{ code, roomIdB64u: "r" }] }, "r"), [], code);
+});

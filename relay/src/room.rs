@@ -596,7 +596,9 @@ impl Room {
                 let _ = done.send(());
             }
             Cmd::Leave { id } => {
-                self.socks.remove(&id);
+                if let Some(s) = self.socks.remove(&id) {
+                    self.peer_gone(&s.cap_id);
+                }
             }
             Cmd::Info { reply } => {
                 let _ = reply.send(Info { admin_pub: self.admin_pub, revoked: self.revoked.clone(), cur_epoch: self.cur_epoch });
@@ -657,10 +659,17 @@ impl Room {
         if self.socks.len() >= self.sh.limits.sockets_per_room {
             return Err(err::QUOTA_EXCEEDED);
         }
-        // NEG-23: the first chain stored for a cap_id is the only one it joins with.
-        if self.chain_for(&leaf.cap_id).is_some_and(|c| c[..] != chain_bytes[..]) {
-            return Err(err::AUTH_FAILED);
-        }
+        // NEG-23: the first chain stored for a cap_id is the only one it joins with, except an ADMIN's renewal of a
+        // claimed Edit link (P0-5), which replaces it.
+        let renewal = match self.chain_for(&leaf.cap_id) {
+            Some(c) if c[..] != chain_bytes[..] => {
+                if !sig::renews(c, &chain_bytes) {
+                    return Err(err::AUTH_FAILED);
+                }
+                true
+            }
+            _ => false,
+        };
         let leaf = &chain[0];
         let is_agent = leaf.flags & 2 != 0;
         let sponsor = if chain.len() == 1 { self.admin_pub } else { leaf.issuer_pub };
@@ -676,6 +685,10 @@ impl Room {
         self.cap_tags.entry(tag32(&leaf.cap_id)).or_insert(leaf.cap_id);
         if self.known_caps.insert(leaf.cap_id) {
             let _ = store::put_cap(&self.sh.db.lock().unwrap(), &self.room_id, &leaf.cap_id, &chain_bytes, self.head_seq + 1, is_agent, &sponsor);
+        }
+        if renewal {
+            let _ = store::renew_cap(&self.sh.db.lock().unwrap(), &self.room_id, &leaf.cap_id, &chain_bytes);
+            self.chains.insert(leaf.cap_id, chain_bytes.clone());
         }
         if !self.chains.contains_key(&leaf.cap_id) {
             if let Ok(Some(c)) = store::cap_chain(&self.sh.db.lock().unwrap(), &self.room_id, &leaf.cap_id) {
@@ -803,6 +816,19 @@ impl Room {
             } else {
                 s.tx.send(wire::error_frame(code, self.cur_epoch, req));
             }
+        }
+    }
+
+    /// PEER_GONE (0.2.4): once no authenticated socket of `cap` is left, every other socket is told,
+    /// so presence of a crashed peer goes without waiting for its ttl. Only authenticated sockets are
+    /// in `socks`, so nothing reaches a socket before AUTH_OK.
+    fn peer_gone(&self, cap: &[u8; 16]) {
+        if self.socks.values().any(|s| &s.cap_id == cap) {
+            return;
+        }
+        let f = Frame::new(wire::encode(ft::PEER_GONE, self.cur_epoch, 0, cap), &self.sh.outbound);
+        for s in self.socks.values() {
+            s.tx.send_frame(&f);
         }
     }
 
@@ -1243,11 +1269,16 @@ impl Room {
         if !self.sh.limits.mutant("statelessPresignAfterRevoke") {
             self.sh.purge(Some((&self.room_id, &self.revoked)));
         }
+        let mut gone = vec![];
         for k in dead {
             if let Some(s) = self.socks.remove(&k) {
                 s.tx.close_with(err::REVOKED, self.cur_epoch, 0);
                 s.tx.kill.notify_one();
+                gone.push(s.cap_id);
             }
+        }
+        for c in gone {
+            self.peer_gone(&c);
         }
         tracing::info!(room = %self.tag, epoch = self.cur_epoch, revoked = rec.revoked.len(), "epoch rotated");
         // The sender gets OP_ACK (zero op_id, seq, chain hash), the rest OP_FANOUT (driver's pick
@@ -1279,7 +1310,7 @@ impl Room {
         let now = self.now();
         // B5 boxes carry a 24 h link cert lifetime: an unclaimed box past that lifetime is useless,
         // so the room sweep burns it rather than keeping the sealed key material around.
-        let _ = store::boxes_expire(&self.sh.db.lock().unwrap(), &self.room_id, now.saturating_sub(DAY_MS));
+        let _ = store::boxes_expire(&self.sh.db.lock().unwrap(), &self.room_id, now.saturating_sub(DAY_MS), now.saturating_sub(store::BOX_CLAIM_MS));
         if let Some(v) = self.verified.as_ref() {
             if v.verified_ms.is_some_and(|t| now >= t + DAY_MS) && v.covers_seq > self.pruned_upto {
                 let rid = &self.room_id[..];

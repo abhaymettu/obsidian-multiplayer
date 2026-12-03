@@ -15,9 +15,9 @@ describe("kill-11 claimed link", () => {
     const { key } = await drive(clock, sa.makeAgentKey({ name: "Bot", slug: "bot", role: 3, expiresInS: 86400, mode: "editor" }));
 
     const first = makePeer(byz.view("bot-mount"), clock, 842, { name: "bot" });
-    const opened = await claimLink(first.transport, "ws://relay", key);
+    const opened = await claimLink(first.transport, "ws://relay", key, undefined, clock.now());
     expect(opened).not.toBe(key);
-    expect(await claimLink(first.transport, "ws://relay", opened)).toBe(opened);   // opened: no second claim
+    expect(await claimLink(first.transport, "ws://relay", opened, undefined, clock.now())).toBe(opened);   // opened: no second claim
     const s1 = await first.engine.mountShare(opened, "a");
     await clock.advance(300);
     expect(s1.state).toBe("live");
@@ -41,10 +41,10 @@ describe("kill-11 claimed link", () => {
     const { key: prop } = await drive(clock, sa.makeAgentKey({ name: "P", slug: "p", role: 3, expiresInS: 86400, mode: "propose" }));
     const { key: ro } = await drive(clock, sa.makeAgentKey({ name: "R", slug: "r", role: 1, expiresInS: 86400 }));
     const t = makePeer(byz.view("p1"), clock, 852, { name: "p" }).transport;
-    const opened = await claimLink(t, "ws://relay", prop);
+    const opened = await claimLink(t, "ws://relay", prop, undefined, clock.now());
     expect(opened).not.toBe(prop);
-    await expect(claimLink(t, "ws://relay", prop)).rejects.toThrow(/ERR_LINK_SPENT/);
-    expect(await claimLink(t, "ws://relay", ro)).toBe(ro);
+    await expect(claimLink(t, "ws://relay", prop, undefined, clock.now())).rejects.toThrow(/ERR_LINK_SPENT/);
+    expect(await claimLink(t, "ws://relay", ro, undefined, clock.now())).toBe(ro);
     const r1 = await makePeer(byz.view("r1"), clock, 853, { name: "r" }).engine.mountShare(ro, "a");
     const r2 = await makePeer(byz.view("r2"), clock, 854, { name: "r" }).engine.mountShare(ro, "b");
     await clock.advance(300);

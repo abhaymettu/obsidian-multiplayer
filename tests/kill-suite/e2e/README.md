@@ -5,7 +5,8 @@ Playwright acceptance suite owned by BUILD-3 (SPEC 2, 12): the KILL-11 guest hal
 | Script | Runs | Needs |
 |---|---|---|
 | `pnpm --filter @obsidian-mp/kill-suite-e2e test` | specs tagged `@guest` (Chromium) and `@webkit` (WebKit) | built guest (`pnpm --filter @obsidian-mp/web-guest build`), relay binary |
-| `pnpm --filter @obsidian-mp/kill-suite-e2e test:obsidian` | specs tagged `@obsidian` | built plugin (`pnpm --filter obsidian-multiplayer build`), Obsidian desktop, relay binary |
+| `pnpm --filter @obsidian-mp/kill-suite-e2e test:obsidian` | specs tagged `@obsidian` | built plugin (`pnpm --filter @obsidian-mp/plugin build`), Obsidian desktop, relay binary |
+| `OBMP_LIVE=1 pnpm exec playwright test live-prod.spec` | `live-prod.spec.ts` against production (mp-relay + mp-share): View-only and single-use Editor links in Chromium and WebKit, agent proposals, Obsidian with a published plugin (`OBMP_PLUGIN_DIR=<release assets>`) | network; throwaway rooms only. `scripts/check-live-deploy.sh` checks the deploy itself |
 
 Each run writes `artifacts/` (git-ignored): `results.json`, `screens/*.png` (light and dark, 1x and 2x), and the throwaway vaults under `artifacts/vaults/` (set `OBMP_VAULT_ROOT` to put them elsewhere).
 

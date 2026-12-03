@@ -96,6 +96,16 @@
   border-bottom-left-radius: 4px;
   border-bottom-right-radius: 0;
 }
+.obmp-caret.obmp-below .obmp-caret-badge {
+  bottom: auto;
+  top: calc(100% + 0.08em);
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 4px;
+}
+.obmp-caret.obmp-below.obmp-flip .obmp-caret-badge {
+  border-top-left-radius: 4px;
+  border-top-right-radius: 0;
+}
 
 /* Agents (4.1): caret and selection drawn with a 1 px dashed outline; people solid. Never pulses. */
 .obmp-caret.obmp-agent::before {

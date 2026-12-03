@@ -62,9 +62,9 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
 
   interface Gen { w: WorkerHandle; rpc: Rpc; socks: Map<number, Socket>; timers: Map<number, unknown>; unwatch: Map<number, () => void>; imp: Map<string, unknown>; dead: boolean }
 
-  function kill(g: Gen) {
+  function kill(g: Gen, reason?: string) {
     if (g.dead) return; g.dead = true;
-    g.rpc.close(); g.w.terminate();
+    g.rpc.close(reason); g.w.terminate();
     for (const s of g.socks.values()) { try { s.close(1001); } catch { /* already closed */ } }
     for (const t of g.timers.values()) o.clock.clearTimeout(t);
     for (const t of g.imp.values()) o.clock.clearTimeout(t);
@@ -97,7 +97,22 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
     if (!disposed) await start().then(() => gen?.rpc.call("resume")).catch(() => undefined);
   }
 
+  // P1-10: a Worker that dies on its own (payload, crash) closes its RPC with the reason, so pending calls reject;
+  // the first death respawns, the second leaves the engine failed with one ENGINE_FAILED alert
+  let deaths = 0; let failed: string | null = null;
+  function onDeath(g: Gen, reason: string) {
+    if (g.dead || disposed) return;
+    kill(g, reason);
+    if (++deaths > 1) {
+      failed = reason;
+      emit({ type: "alert", alert: { code: "ENGINE_FAILED", roomIdB64u: "", detail: reason } });
+      return;
+    }
+    void Promise.resolve(starting).catch(() => undefined).then(() => start()).then(() => gen?.rpc.call("resume")).catch(() => undefined);
+  }
+
   function start(): Promise<Gen> {
+    if (failed) return Promise.reject(Object.assign(new Error(failed), { name: "WorkerGone" }));
     if (gen && !gen.dead) return Promise.resolve(gen);
     if (starting) return starting;
     starting = (async () => {
@@ -159,6 +174,7 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
         },
         "b.can": (bid: number, can: [boolean, boolean]) => { const b = binds.get(bid); if (b) b.can = can; },
       }, { stamp: () => o.clock.now() });
+      w.onError?.((reason) => onDeath(g, reason));
       const init: WorkerInit = {
         platform: o.platform, relayUrl: o.relayUrl, deviceName: o.deviceName, agent: o.agent, initials: o.initials, recycleBytes, hydrationCap: o.hydrationCap, noBatch, syncScope,
         disk: o.disk ? { caseInsensitive: o.disk.caseInsensitive, normInsensitive: o.disk.normInsensitive, illegal: o.disk.illegalChars.source, illegalFlags: o.disk.illegalChars.flags, exists: typeof o.disk.exists === "function" } : null,
@@ -201,14 +217,14 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
     get state(): ShareHandle["state"] { return this.s?.state ?? "offline"; }
     get rootPath(): string | undefined { return this.s?.rootPath; }
     private async call<T>(m: string, ...a: unknown[]): Promise<T> { return (await rpcNow()).call<T>("call", this.roomIdB64u, m, a); }
-    makeLink(role: 1 | 3) { return this.call<string>("makeLink", role); }
+    makeLink(role: 1 | 3, origin?: string) { return this.call<string>("makeLink", role, origin); }
     invite(kx: Uint8Array, sign: Uint8Array, role: Role) { return this.call<Invite>("invite", kx, sign, role); }
     revoke(capId: Uint8Array) { return this.call<void>("revoke", capId); }
     rotate() { return this.call<void>("rotate"); }
     rejoin() { return this.call<void>("rejoin"); }
     agentEdit(path: string, base: Frontiers, edit: { splices?: Array<{ pos: number; del: number; insert: string }>; newText?: string }, mode: "direct" | "propose") { return this.call<Frontiers>("agentEdit", path, base, edit, mode); }
     read(path: string, at?: Frontiers) { return this.call<{ text: string; version: Frontiers }>("read", path, at); }
-    makeAgentKey(q: { name: string; slug: string; role?: 1 | 3; expiresInS?: number; mode?: AgentMode }) { return this.call<AgentKey>("makeAgentKey", q); }
+    makeAgentKey(q: { name: string; slug: string; role?: 1 | 3; expiresInS?: number; mode?: AgentMode; origin?: string }) { return this.call<AgentKey>("makeAgentKey", q); }
     revokeMany(capIds: Uint8Array[]) { return this.call<void>("revokeMany", capIds); }
     policy(): PolicyView { return this.s?.policy ?? { agents: [], all_agents: "live", protected_extra: [], settings: {} }; }
     setPolicy(c: PolicyChange) { return this.call<void>("setPolicy", c); }
@@ -221,6 +237,7 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
     proposalText(path: string, pidHex: string): string | undefined { return this.s?.proposals?.[path]?.find((p) => p.pidHex === pidHex)?.text; }
     listVersions(path: string) { return this.call<VersionInfo[]>("listVersions", path); }
     ownCertExpiry(): number { return this.s?.ownCertExpiry ?? 0; }
+    renewedCaps(): string[] { return this.s?.renewedCaps ?? []; }
     awaitDurable(docIds?: DocId[]) { return this.call<DurablePoint>("awaitDurable", docIds); }
     authorship(path: string, from?: number, to?: number) { return this.call<AuthorRun[]>("authorship", path, from, to); }
     quarantined() { return this.call<QuarantineInfo[]>("quarantined"); }
@@ -263,12 +280,14 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
       const s = await (await rpcNow()).call<ShareSnap>("createShare", rootPath, kind);
       snaps.set(s.roomIdB64u, s); const p = proxies.get(s.roomIdB64u) ?? new ShareProxy(s.roomIdB64u); proxies.set(s.roomIdB64u, p); return p;
     },
-    async mountShare(invite, rootPath) {
-      const s = await (await rpcNow()).call<ShareSnap>("mountShare", invite, rootPath);
+    async mountShare(invite, rootPath, mo) {
+      const s = await (await rpcNow()).call<ShareSnap>("mountShare", invite, rootPath, mo);
       snaps.set(s.roomIdB64u, s); const p = proxies.get(s.roomIdB64u) ?? new ShareProxy(s.roomIdB64u); proxies.set(s.roomIdB64u, p); return p;
     },
     shares() { return [...proxies.values()]; },
     async suspend(o?: { drainMs?: number }) { if (gen) await gen.rpc.call("suspend", o).catch(() => undefined); },
+    leave() { gen?.rpc.emit("leave"); },
+    setName(n, i) { o.deviceName = n; o.initials = i; gen?.rpc.emit("setName", n, i); },   // a respawn starts with it too
     async setSyncScope(s) { syncScope = s; if (gen) await gen.rpc.call("setSyncScope", s).catch(() => undefined); },
     async resume() {
       if (!gen) {

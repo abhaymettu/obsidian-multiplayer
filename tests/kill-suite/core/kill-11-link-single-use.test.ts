@@ -1,6 +1,6 @@
 // P0-10 B5: edit links are single-use and expire. The fragment carries a random admission secret in place of the
 // raw kEpoch; the real kEpoch sits in a relay-held key-wrap box keyed by HKDF(secret) that the relay burns on the
-// first claim. The second join on a spent link fails ERR_LINK_SPENT, a join after 24 h fails on the expired cert,
+// first claim. The second join on a spent link fails ERR_LINK_SPENT, a join after 24 h fails ERR_LINK_EXPIRED before any claim,
 // and neither the secret nor kEpoch ever appears on the relay in plaintext.
 import { describe, expect, it } from "vitest";
 import { ByzRelay, FakeClock, makePeer } from "../harness/index.js";
@@ -34,7 +34,7 @@ describe("kill-11 link single use", () => {
     const link = await sa.makeLink(3);
     await clock.advance(24 * 3600 * 1000 + 60 * 1000);
     const dave = peer("dave", 812);
-    await expect(dave.engine.mountShare(link, "d/plan.md")).rejects.toThrow(/ERR_UNAUTHORIZED_WRITER|ERR_CERT_EXPIRED/);
+    await expect(dave.engine.mountShare(link, "d/plan.md")).rejects.toThrow(/ERR_LINK_EXPIRED/);   // C41: an expired link says so before any claim
   });
 
   it("the relay never sees the admission secret or kEpoch in plaintext", async () => {

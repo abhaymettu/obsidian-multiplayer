@@ -152,9 +152,8 @@ pub async fn run(sh: Arc<Shared>, mut ws: WebSocket, room_id: [u8; 32], mut guar
     let lim = sh.limits.clone();
     let deadline = Instant::now() + Duration::from_millis(lim.auth_timeout_ms);
     let Some(room) = sh.room(&room_id).map(|r| Leave { room: r, id: None }) else {
-        let _ = ws.send(Message::Binary(wire::error_frame(err::ROOM_NOT_FOUND, 0, 0).into())).await;
-        let _ = tokio::time::timeout_at(deadline, async { while let Some(Ok(_)) = ws.recv().await {} }).await;
-        return;
+        // a room the relay does not hold: ERROR 9 and Close, so the client stops rather than waiting out the auth timeout
+        return send_close(&mut ws, wire::error_frame(err::ROOM_NOT_FOUND, 0, 0)).await;
     };
     let mut nonce = [0u8; 32];
     getrandom::getrandom(&mut nonce).unwrap();

@@ -102,7 +102,7 @@ impl Default for Limits {
         Limits {
             preauth_frame_max: 4096,
             auth_timeout_ms: 10_000,
-            idle_close_ms: 60_000,
+            idle_close_ms: 90_000,
             op_rate: 60.0,
             op_burst: 120.0,
             eph_rate: 30.0,

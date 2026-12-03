@@ -113,6 +113,18 @@ export const boundPeer = (capId: Uint8Array, low31: number | bigint) => (BigInt(
 export const agentReplicaPeer = (capId: Uint8Array, replicaId16: Uint8Array) => boundPeer(capId, H31(cat(A("obmp-agent-v1"), capId, replicaId16)));
 export const peerBoundTo = (peer: bigint, capId: Uint8Array) => peer >> 63n === 0n && ((peer >> 31n) & 0xffffffffn) === BigInt(tag32(capId));
 /** Chain validity (5.3, B1, B13). Bad signature: ERR_SIG_INVALID; bad structure, revoked, expired: ERR_UNAUTHORIZED_WRITER. */
+/** P0-5: `next` renews `prev` for one claimed Edit link: the same chain except the leaf's expires_at (both nonzero)
+ *  and signature, on a person's link leaf (role 3, is_link, not is_agent). Signatures are verifyChain's job. */
+export function isRenewal(prev: Uint8Array[], next: Uint8Array[]): boolean {
+  if (prev.length !== next.length || prev.length < 1) return false;
+  for (let i = 1; i < prev.length; i++) if (!eq(prev[i], next[i])) return false;
+  const a = prev[0], b = next[0];
+  if (a.length !== W.CERT_LEN || b.length !== W.CERT_LEN) return false;
+  for (let i = 0; i < W.CERT_PAYLOAD_LEN; i++) if ((i < 118 || i >= 126) && a[i] !== b[i]) return false;
+  const ca = W.decodeCapCert(a), cb = W.decodeCapCert(b);
+  return ca.role === 3 && ca.flags === 1 && ca.expiresAt !== 0n && cb.expiresAt !== 0n;
+}
+
 export function verifyChain(certBytes: Uint8Array[], ctx: ChainCtx): { leaf: W.CapCert; role: number; certs: W.CapCert[] } {
   if (certBytes.length < 1 || certBytes.length > 2) throw new CryptoError("ERR_UNAUTHORIZED_WRITER", "chain length");
   const certs = certBytes.map(W.decodeCapCert);
@@ -381,9 +393,8 @@ export async function decryptBlob(cek: Uint8Array, roomId: Uint8Array, blobId: U
 export const dedupKey = (kDedup: Uint8Array, pt: Uint8Array) => blake3(pt, kDedup);
 
 // ---------- 5.13 fragment, 5.3 invite ----------
-/** The default share origin, passed by callers that have no configured one. The builder itself holds no
- *  hidden fallback: every link is built on the origin its caller names. */
-export const SHARE_ORIGIN = "https://mp-share.abhaymettu.com";
+/** The builder holds no hidden fallback: every link is built on the origin its caller names. */
+export { SHARE_ORIGIN } from "../origin.js";
 export function makeLinkUrl(origin: string, roomId: Uint8Array, f: W.FragmentBody): string {
   return `${origin}/r/${b64u(roomId)}#v1.${b64u(W.encodeFragmentBody(f))}`;
 }

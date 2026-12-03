@@ -5,6 +5,7 @@ import { test, expect, type Page, type WebSocketRoute } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 import { startRelay, freePort, type RelayHandle } from "./fixtures/relay";
 import { startGuestServer, type GuestServer } from "./fixtures/guest-server";
+import { gotoGuest } from "./fixtures/guest-scene";
 import { NodePeer, type TextEditor } from "./fixtures/peer";
 import { parseLinkKey } from "./fixtures/link";
 
@@ -125,7 +126,7 @@ test("@guest KILL-06: READ guest is read-only, crafted OP_DELTA gets ERROR 1, re
   // WRITE guest B joins and edits
   const ctxB = await browser.newContext();
   const b = await ctxB.newPage();
-  await b.goto(writeLink);
+  await gotoGuest(b, writeLink);
   await expect(b.locator(".g-status")).toHaveText("Live", { timeout: 20_000 });
   await b.locator(".cm-content").click();
   await b.keyboard.type("x");

@@ -3,7 +3,7 @@ import esbuild from "esbuild";
 import { readFileSync, writeFileSync, statSync } from "node:fs";
 import builtins from "builtin-modules";
 import { createRequire } from "node:module";
-import { packPayload, readWasm } from "./scripts-payload.mjs";
+import { packPayload, packPayloadSmallest, readWasm } from "./scripts-payload.mjs";
 
 // Obsidian loads one main.js. The engine runs in a Worker (SPEC 4.3): worker JS and Loro WASM travel as separate
 // deflate-raw base64 payloads. They inflate only when the first engine Worker spawns, never during plugin load.
@@ -29,7 +29,7 @@ async function enginePayload() {
     alias: { "loro-crdt/web": loroWeb, "loro-crdt": loroWeb },
     logLevel: "warning",
   });
-  return packPayload(r.outputFiles[0].text, readWasm(fromCore));
+  return (prod ? packPayloadSmallest : packPayload)(r.outputFiles[0].text, readWasm(fromCore));
 }
 const payloadPlugin = {
   name: "obmp-engine-payload",

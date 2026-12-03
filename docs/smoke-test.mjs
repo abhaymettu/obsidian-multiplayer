@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Docs smoke test: the commands in the README, guides and agent files must run as written.
 //
-//   node packages/agent-peer/scripts/build.mjs && node docs/smoke-test.mjs
+//   OBMP_AGENT_DIR=<checkout of github.com/abhaymettu/obmp-agent> node docs/smoke-test.mjs
+//   (scripts/agent-suite.sh sets it up: the pinned obmp-agent with this tree as its upstream/)
 //
 // 1. Every `$ obmp-agent ...` transcript in a ```sh block runs in a fresh Native vault, top to bottom, and its
 //    output must match the lines under it. `...` in the doc matches anything; version strings, handoff ids and
@@ -17,7 +18,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const root = new URL("..", import.meta.url).pathname;
-const bin = join(root, "packages/obmp-agent/bin/obmp-agent.mjs");
+const agentDir = process.env.OBMP_AGENT_DIR;
+if (!agentDir) { console.error("docs/smoke-test.mjs: set OBMP_AGENT_DIR to an obmp-agent checkout (scripts/agent-suite.sh does)"); process.exit(2); }
+const bin = join(agentDir, "bin/obmp-agent.mjs");
 const TRANSCRIPT_DOCS = ["README.md", "docs/quickstart.md", "docs/integration-guide.md"];
 const ALL_DOCS = [...TRANSCRIPT_DOCS, "docs/AGENTS-template.md", "SKILL.md", "llms.txt"];
 
@@ -119,7 +122,7 @@ function checkMcp(label, r) {
 // 2. Verbs and flags
 const help = execFileSync("node", [bin, "help"], { env, encoding: "utf8" });
 const verbs = new Set(help.match(/<([a-z|-]+)>/)[1].split("|").concat("help"));
-const srcText = walk(join(root, "packages/agent-peer/src")).map((f) => readFileSync(f, "utf8")).join("\n");
+const srcText = walk(join(agentDir, "src")).map((f) => readFileSync(f, "utf8")).join("\n");
 const seen = new Set();
 for (const doc of ALL_DOCS) {
   const text = readFileSync(join(root, doc), "utf8");
@@ -135,7 +138,7 @@ for (const doc of ALL_DOCS) {
         const name = flag.slice(2);
         const known = srcText.includes(`args.f["${name}"]`) || srcText.includes(`"${name}"`) || (!name.includes("-") && new RegExp(`args\\.f\\.${name}\\b`).test(srcText));
         if (!known)
-          bad(`${doc}: obmp-agent ${verb} ${flag} is not a flag in packages/agent-peer/src`);
+          bad(`${doc}: obmp-agent ${verb} ${flag} is not a flag in obmp-agent src`);
       }
     }
   }

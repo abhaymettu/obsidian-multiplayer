@@ -27,11 +27,16 @@
   transition: transform 200ms var(--obmp-ease);
 }
 .obmp-seg[data-value="3"] .obmp-seg-thumb { transform: translateX(100%); }
+.obmp-seg.obmp-seg-3 { grid-template-columns: repeat(3, 1fr); }
+.obmp-seg-3 .obmp-seg-thumb { width: calc((100% - 6px) / 3); }
+.obmp-seg-3[data-idx="1"] .obmp-seg-thumb { transform: translateX(100%); }
+.obmp-seg-3[data-idx="2"] .obmp-seg-thumb { transform: translateX(200%); }
 /* Bare buttons. Obsidian paints buttons through these variables, so clearing them drops its fill and shadow without
    !important. */
 .obmp-seg-opt,
 .obmp-revoke,
 .obmp-rotate,
+.obmp-add-agent,
 .obmp-proposal-mark {
   --interactive-normal: transparent;
   --interactive-hover: transparent;
@@ -95,7 +100,8 @@ button.obmp-seg-opt:focus-visible { box-shadow: none; }
 }
 .obmp-link-icon svg { width: 14px; height: 14px; }
 .obmp-revoke,
-.obmp-rotate {
+.obmp-rotate,
+.obmp-add-agent {
   height: 26px;
   padding: 0 8px;
   border: 0;
@@ -105,10 +111,12 @@ button.obmp-seg-opt:focus-visible { box-shadow: none; }
   transition: color 150ms ease, transform 140ms var(--obmp-ease);
 }
 .obmp-revoke:active,
-.obmp-rotate:active { transform: scale(0.97); }
+.obmp-rotate:active,
+.obmp-add-agent:active { transform: scale(0.97); }
 @media (hover: hover) and (pointer: fine) {
   .obmp-revoke:hover { color: var(--text-error); }
-  .obmp-rotate:hover { color: var(--text-normal); }
+  .obmp-rotate:hover,
+  .obmp-add-agent:hover { color: var(--text-normal); }
 }
 .obmp-share-foot { display: flex; justify-content: flex-start; margin: 2px -8px -4px; }
 
@@ -125,7 +133,15 @@ button.obmp-seg-opt:focus-visible { box-shadow: none; }
 .obmp-badge.obmp-mini .obmp-shape { width: 8px; height: 8px; }
 .obmp-more { color: var(--text-muted); font-size: var(--font-ui-smaller); }
 
-.obmp-reason-modal .obmp-fingerprint { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--background-secondary); }
+.obmp-fingerprint { padding: 10px 12px; border-radius: 8px; background: var(--background-secondary); }
+.obmp-fingerprint.is-empty { display: none; }
+.obmp-reason-modal .obmp-fingerprint { margin-top: 12px; }
+.obmp-agent-add { display: flex; flex-direction: column; gap: 8px; margin-top: -4px; }
+.obmp-agent-add:not(.is-open) { align-items: flex-start; margin-left: -8px; }
+.obmp-agent-add:empty { display: none; }
+.obmp-agent-name { width: 100%; }
+.obmp-agent-actions { display: flex; gap: 8px; }
+.obmp-agent-actions button { flex: 1; }
 .obmp-fp-label { font-size: var(--font-ui-smaller); color: var(--text-muted); }
 .obmp-fp-words { font-family: var(--font-monospace); font-size: var(--font-ui-small); margin-top: 2px; }
 
@@ -137,7 +153,8 @@ button.obmp-seg-opt:focus-visible { box-shadow: none; }
   .obmp-seg-thumb,
   .obmp-copy,
   .obmp-revoke,
-  .obmp-rotate { transition: none; }
+  .obmp-rotate,
+  .obmp-add-agent { transition: none; }
 }
 
 .obmp-badge.obmp-avatar { justify-content: center; min-width: 46px; height: 22px; line-height: 22px; border-radius: 6px; font-size: 11px; gap: 4px; padding: 0 6px; }

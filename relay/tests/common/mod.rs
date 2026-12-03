@@ -524,9 +524,9 @@ impl Client {
     }
     /// Next frame of type `t`, failing on anything else except frames listed in `skip`.
     /// Next frame that is not a room broadcast (CAP_CERTS, OP_FANOUT, CHECKPOINT_STATUS, STAMP_FANOUT,
-    /// EPHEMERAL) unless `want` is that type.
+    /// EPHEMERAL, SYNC_CHECKPOINT, PEER_GONE) unless `want` is that type.
     pub async fn next_skipping(&mut self, want: u8) -> Option<Frame> {
-        const BCAST: [u8; 6] = [ft::CAP_CERTS, ft::OP_FANOUT, ft::CHECKPOINT_STATUS, ft::STAMP_FANOUT, ft::EPHEMERAL, ft::SYNC_CHECKPOINT];
+        const BCAST: [u8; 7] = [ft::CAP_CERTS, ft::OP_FANOUT, ft::CHECKPOINT_STATUS, ft::STAMP_FANOUT, ft::EPHEMERAL, ft::SYNC_CHECKPOINT, ft::PEER_GONE];
         loop {
             let f = self.recv().await?;
             if f.t != want && BCAST.contains(&f.t) {
@@ -581,7 +581,7 @@ impl Client {
                 assert_eq!(f.req, req);
                 return (wire::be64(&f.body[16..]), wire::a32(&f.body[24..]));
             }
-            assert!(f.t == ft::OP_FANOUT || f.t == ft::CAP_CERTS || f.t == ft::STAMP_FANOUT, "unexpected 0x{:02x} {:?}", f.t, f.err_code());
+            assert!(f.t == ft::OP_FANOUT || f.t == ft::CAP_CERTS || f.t == ft::STAMP_FANOUT || f.t == ft::PEER_GONE, "unexpected 0x{:02x} {:?}", f.t, f.err_code());
         }
     }
 }

@@ -57,3 +57,78 @@ async fn boxes_expire_after_24h_in_maintenance() {
     r.tick(&room.id).await;
     assert_eq!(count(), 0, "unclaimed box older than 24 h is swept");
 }
+
+async fn post_claim(r: &Relay, lk: &str, nonce: &[u8]) -> reqwest::Response {
+    client().post(format!("{}/v1/box/{}", r.http, lk)).header("content-type", "application/octet-stream").body(nonce.to_vec()).send().await.unwrap()
+}
+
+/// P1-7: a claim by POST with a client nonce keeps the box readable to that nonce for 10 min, so a
+/// dropped claim response or a tab closed mid-join does not burn the link.
+#[tokio::test]
+async fn box_nonce_claim_is_retryable_by_the_same_nonce_for_10_min() {
+    let r = Relay::inproc().await;
+    let room = r.create_room().await;
+    let bob = room.member(3);
+    let lk = b64u(&rand::<16>());
+    let body = box_body();
+    let path = format!("/v1/rooms/{}/box/{}", b64u(&room.id), lk);
+    assert_eq!(http_send(&r.http, &bob, "PUT", &path, r.now_s(), body.clone()).await.status(), 201);
+    let (na, nb) = (rand::<16>(), rand::<16>());
+
+    let res = post_claim(&r, &lk, &na).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.bytes().await.unwrap().to_vec(), body);
+    // the same nonce again: the same bytes
+    let res = post_claim(&r, &lk, &na).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.bytes().await.unwrap().to_vec(), body);
+    // another nonce, or a 0.2.3 GET: spent
+    assert_eq!(post_claim(&r, &lk, &nb).await.status(), 404);
+    assert_eq!(client().get(format!("{}/v1/box/{}", r.http, lk)).send().await.unwrap().status(), 404);
+    // still the owner's at 9 min, gone past 10 min (a minute of margin for real time under load)
+    r.advance_ms(9 * 60 * 1000);
+    assert_eq!(post_claim(&r, &lk, &na).await.status(), 200);
+    r.advance_ms(60 * 1000 + 1);
+    assert_eq!(post_claim(&r, &lk, &na).await.status(), 404);
+    // the maintenance pass removes the claimed row once its window is over
+    r.tick(&room.id).await;
+    let n: i64 = r.sh.as_ref().unwrap().db.lock().unwrap().query_row("SELECT COUNT(*) FROM boxes", [], |x| x.get(0)).unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn box_nonce_claim_after_get_is_spent_and_bad_nonce_is_400() {
+    let r = Relay::inproc().await;
+    let room = r.create_room().await;
+    let bob = room.member(3);
+    let lk = b64u(&rand::<16>());
+    let path = format!("/v1/rooms/{}/box/{}", b64u(&room.id), lk);
+    assert_eq!(http_send(&r.http, &bob, "PUT", &path, r.now_s(), box_body()).await.status(), 201);
+    assert_eq!(post_claim(&r, &lk, &[7u8; 15]).await.status(), 400);
+    assert_eq!(post_claim(&r, &lk, &[7u8; 17]).await.status(), 400);
+    // a bad nonce claimed nothing: the GET still opens it once
+    assert_eq!(client().get(format!("{}/v1/box/{}", r.http, lk)).send().await.unwrap().status(), 200);
+    assert_eq!(post_claim(&r, &lk, &rand::<16>()).await.status(), 404);
+    assert_eq!(post_claim(&r, &b64u(&rand::<16>()), &rand::<16>()).await.status(), 404);
+}
+
+#[tokio::test]
+async fn box_post_passes_cors_preflight() {
+    let r = Relay::inproc().await;
+    let lk = b64u(&rand::<16>());
+    for origin in ["https://mp-share.abhaymettu.com", "app://obsidian.md"] {
+        let res = client()
+            .request(reqwest::Method::OPTIONS, format!("{}/v1/box/{}", r.http, lk))
+            .header("origin", origin)
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "content-type")
+            .send()
+            .await
+            .unwrap();
+        assert!(res.status().is_success(), "{origin}: {}", res.status());
+        let h = res.headers();
+        assert_eq!(h.get("access-control-allow-origin").and_then(|v| v.to_str().ok()), Some(origin));
+        assert!(h.get("access-control-allow-methods").and_then(|v| v.to_str().ok()).unwrap_or("").contains("POST"));
+        assert!(h.get("access-control-allow-headers").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase().contains("content-type"));
+    }
+}

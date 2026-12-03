@@ -1,8 +1,22 @@
 //! Signature predicate (SPEC 5.3 B12) and CapCert chain validity (5.3, ADR-09).
 
-use crate::wire::{err, CapCert};
+use crate::wire::{self, err, CapCert};
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use ed25519_dalek::{Signature, VerifyingKey};
+
+/// P0-5: `next` renews `prev`, two encoded chains (`chain_len u8 || certs`) of one claimed Edit link: equal except
+/// the leaf's expires_at and signature, the leaf a person's link cert (role 3, flags exactly is_link), both expiries
+/// nonzero and `next`'s later. Signatures are checked where the presented chain is validated.
+pub fn renews(prev: &[u8], next: &[u8]) -> bool {
+    let n = 1 + wire::CERT_LEN;
+    if prev.len() != next.len() || prev.len() < n || prev[0] != next[0] || prev[n..] != next[n..] {
+        return false;
+    }
+    let (a, b) = (&prev[1..n], &next[1..n]);
+    let (Ok(ca), Ok(cb)) = (CapCert::parse(a), CapCert::parse(b)) else { return false };
+    ca.role == 3 && ca.flags == 1 && ca.expires_at != 0 && cb.expires_at > ca.expires_at
+        && (0..wire::CERT_PAYLOAD_LEN).all(|i| (118..126).contains(&i) || a[i] == b[i])
+}
 
 /// Canonical encoding (y < p) and not of small order.
 fn point_ok(b: &[u8; 32]) -> bool {

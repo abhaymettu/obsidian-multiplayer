@@ -1,6 +1,6 @@
 {
-  "name": "obsidian-multiplayer",
-  "version": "0.2.3",
+  "name": "@obsidian-mp/plugin",
+  "version": "0.2.4",
   "private": true,
   "type": "module",
   "description": "Live co-editing for Obsidian notes and folders, end-to-end encrypted.",
@@ -22,6 +22,7 @@
     "@codemirror/language": "6.13.1",
     "@codemirror/state": "6.7.6",
     "@codemirror/view": "6.44.2",
+    "@gfx/zopfli": "1.0.15",
     "@lezer/common": "1.5.7",
     "@types/node": "^26.6.11",
     "builtin-modules": "5.5.0",

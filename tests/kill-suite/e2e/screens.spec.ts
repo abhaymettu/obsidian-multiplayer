@@ -62,7 +62,7 @@ test("@obsidian screens: share modal, status bar, carets with 4 collaborators", 
       expect((b.text ?? "").trim().length).toBeGreaterThan(0);
       expect(b.shape).toBeTruthy();
     }
-    expect(badges.some((b) => b.text?.startsWith("AI "))).toBe(true);
+    expect(badges.some((b) => b.text?.startsWith("[AI: "))).toBe(true);
   } finally {
     await scene?.stop();
     await relay.close();

@@ -14,7 +14,7 @@ async function setup() {
   const sa = await a.engine.createShare("n/x.md", "note"); await clock.advance(100);
   const ea = new MemEditor(new Uint8Array(16)); const ba = await sa.bind("n/x.md", ea);
   type(ea, ba, 0, 0, "hello world"); await clock.advance(500);
-  expect(b.ctl.spawned()).toBe(0);                 // nothing starts before a share needs it (4.3 item 1)
+  expect(b.ctl.spawned()).toBe(0);                 // nothing starts before a share needs it (4.3 item 1, design C28)
   const sb = await b.engine.mountShare(await sa.makeLink(3), "m/x.md"); await clock.advance(1000);
   const eb = new MemEditor(new Uint8Array(16)); const bb = await sb.bind("m/x.md", eb); await clock.advance(100);
   return { clock, relay, a, b, sa, sb, ea, ba, eb, bb };

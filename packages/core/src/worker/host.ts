@@ -32,6 +32,7 @@ export interface ShareSnap {
   policy?: PolicyView; proposals?: Record<string, ProposalInfo[]>;
   /** this device's leaf cert expiry (unix s, 0: none) */
   ownCertExpiry?: number;
+  renewedCaps?: string[];
 }
 /** Local commits between memory reads (4.3 item 4, E4). */
 export const RECYCLE_CHECK_COMMITS = 1000;
@@ -178,7 +179,7 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
     const has = (s as unknown as { hasProposals?: (p: string) => boolean }).hasProposals;
     for (const f of files) { const full = r.kind === "note" ? r.rootPath : `${r.rootPath}/${f}`; try { if (has ? !has.call(s, full) : false) continue; const v = s.proposals(full); if (v.length) proposals[full] = v; } catch { /* no doc */ } }
     let ownCertExpiry: number | undefined; try { ownCertExpiry = s.ownCertExpiry?.(); } catch { ownCertExpiry = undefined; }
-    return { roomIdB64u: s.roomIdB64u, role: s.role, state: s.state, files, fingerprint: s.safetyFingerprint(), fingerprintSeq: s.safetySeq(), rootPath: r.rootPath, kind: r.kind, states, policy, proposals, ownCertExpiry };
+    return { roomIdB64u: s.roomIdB64u, role: s.role, state: s.state, files, fingerprint: s.safetyFingerprint(), fingerprintSeq: s.safetySeq(), rootPath: r.rootPath, kind: r.kind, states, policy, proposals, ownCertExpiry, renewedCaps: s.role === 4 ? s.renewedCaps?.() : undefined };
   };
   const snaps = () => { for (const s of engine?.shares() ?? []) handles.set(s.roomIdB64u, s); return [...handles.values()].map(snap); };
   const pushSnaps = () => { const v = snaps(); const j = JSON.stringify(v, (_k, x: unknown) => (typeof x === "bigint" ? `${x}n` : x)); if (j !== lastSnap) { lastSnap = j; rpc.emit("snap", v); } };
@@ -244,10 +245,11 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
       "sock.closed": (sid: number, code: number) => { const st = socks.get(sid); if (!st) return; st.open = false; socks.delete(sid); for (const cb of st.close) cb(code); },
       "disk.ev": (id: number, ev: Parameters<Parameters<DiskPort["watch"]>[0]>[0]) => { watches.get(id)?.(ev); },
       async createShare(root: string, kind: "note" | "folder") { const s = await engine!.createShare(root, kind); handles.set(s.roomIdB64u, s); return snap(s); },
-      async mountShare(inv: string, root: string) { const s = await engine!.mountShare(inv, root); handles.set(s.roomIdB64u, s); return snap(s); },
+      async mountShare(inv: string, root: string, mo?: { claimNonce?: Uint8Array }) { const s = await engine!.mountShare(inv, root, mo); handles.set(s.roomIdB64u, s); return snap(s); },
       snaps: () => snaps(),
-      suspend: (o?: { drainMs?: number }) => engine!.suspend(o), resume: () => engine!.resume(), dispose: async () => { await engine?.dispose(); },
+      suspend: (o?: { drainMs?: number }) => engine!.suspend(o), resume: () => engine!.resume(), leave: () => engine?.leave?.(), dispose: async () => { await engine?.dispose(); },
       setSyncScope: (s: SyncScope | null) => engine!.setSyncScope!(s),
+      setName: (n: string, i?: string) => engine?.setName?.(n, i),
       /** persist every doc before a recycle (4.3 item 4) */
       persist: async () => { for (const s of handles.values()) await (s as unknown as { persistDocs(): Promise<void> }).persistDocs().catch(() => undefined); },
       async call(room: string, m: string, args: unknown[]) {

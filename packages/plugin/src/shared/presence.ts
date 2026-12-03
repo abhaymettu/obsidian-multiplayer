@@ -65,9 +65,9 @@ export function peerIndex(p: PeerView): number {
   return presenceIndex(p.capIdB64u);
 }
 
-/** Visible badge text: initials for people, "AI <name>" for agents; bidi controls spelled out (C43). */
+/** Visible badge text: initials for people, "[AI: <name>]" for agents (SPEC 8); bidi controls spelled out (C43). */
 export function badgeText(p: PeerView): string {
-  if (p.agent) return `AI ${spellBidi(p.name || "agent")}`;
+  if (p.agent) return `[AI: ${spellBidi(p.name || "agent")}]`;
   const i = spellBidi((p.initials || "").trim());
   return i || initialsOf(p.name);
 }

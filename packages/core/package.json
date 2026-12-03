@@ -1,6 +1,6 @@
 {
   "name": "@obsidian-mp/core",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": true,
   "type": "module",
   "main": "./src/index.ts",
@@ -11,7 +11,8 @@
     "./wire": "./src/wire/index.ts",
     "./crypto": "./src/crypto/index.ts",
     "./worker": "./src/worker/index.ts",
-    "./rules": "./src/doc/rules.ts"
+    "./rules": "./src/doc/rules.ts",
+    "./origin": "./src/origin.ts"
   },
   "scripts": {
     "test": "vitest run",

@@ -4,7 +4,7 @@
 
 Key facts for agents:
 
-- Install: `npm install -g obmp-agent` (Node 22+, no native build). MCP server: `obmp-agent mcp <alias>`; plain vault folder: `obmp-agent mcp --vault <dir>`.
+- Install: `npm install -g github:abhaymettu/obmp-agent` (Node 24.22+ or 26.11+, no native build). Source: https://github.com/abhaymettu/obmp-agent MCP server: `obmp-agent mcp <alias>`; plain vault folder: `obmp-agent mcp --vault <dir>`.
 - Keys live in `~/.obmp/agents/<alias>.key`. Never put a key on a command line or in chat; the CLI refuses it with exit 11.
 - Read a note with `read_file`, keep its `version`, pass it as `base_version` on `edit_file` or `patch_section`. Writes merge with concurrent edits.
 - In Propose mode use `propose_edit` and `propose_file`. Never write `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, `.agents/` (except appending handoffs and your own proposals) or `.obsidian/`.

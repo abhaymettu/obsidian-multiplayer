@@ -44,6 +44,8 @@ export interface RoomHooks {
   /** a connect attempt failed (the relay is out of reach; the room retries with backoff) */
   unreachable?(): void;
   presence?(p: PresenceRx): void;
+  /** PEER_GONE (0.2.4): the last socket of this cap left the room */
+  peerGone?(capId: Uint8Array): void;
   stamp?(s: C.StampPlain & { deviceTag: Uint8Array; fileTag: Uint8Array; slot: number }): void;
   snapshotDocs?(): Array<[Uint8Array, Uint8Array]> | Promise<Array<[Uint8Array, Uint8Array]>>;
   /** drain the engine's import buffer (and the cold-doc loads it waits on) and check cold docs' queued updates, so
@@ -130,6 +132,7 @@ export class RoomClient {
   private queue: Promise<void> = Promise.resolve();
   private idleT: unknown = null; private pongT: unknown = null; private reconnT: unknown = null; private electT: unknown = null; private epochAskT: unknown = null;
   private backoff = 0;
+  private quotaAlerted = false;
   private stopped = false;
   private suspended = false;
   plan = 1;
@@ -277,8 +280,8 @@ export class RoomClient {
     this.commitInflight = false; this.pendingCommit = null;
   }
   private clearTimers() {
-    for (const t of [this.idleT, this.pongT]) if (t) this.o.clock.clearTimeout(t);
-    this.idleT = this.pongT = null;
+    for (const t of [this.idleT, this.pongT, this.presT]) if (t) this.o.clock.clearTimeout(t);
+    this.idleT = this.pongT = this.presT = null; this.presPending = null;   // a held presence needs a live socket
     const w = this.capWaiters.splice(0); for (const x of w) { this.o.clock.clearTimeout(x.t); x.f(); }
   }
   private touch() {
@@ -312,8 +315,15 @@ export class RoomClient {
       // a resume (app back in front) or another suspend during the drain owns the socket now
       if (gen !== this.lifeGen) return;
     }
+    const was = this.state;
     this.suspended = true; this.clearTimers(); if (this.reconnT) { this.o.clock.clearTimeout(this.reconnT); this.reconnT = null; } this.sock?.close(1000); this.sock = null; if (this.state !== "detached") this.state = "offline";
+    // the socket's own close callback comes later (a real WebSocket, a Worker proxy) and no longer owns this.sock,
+    // so the move to offline is reported here; stop() is the end of the room and reports nothing
+    if (was !== this.state && !this.stopped) this.o.hooks.status();
   }
+  /** A renewed chain (P0-5): the relay holds a live socket to the expiry it authenticated with, so a new socket
+   *  authenticates with the renewed chain now (state, outbox and keys stay). */
+  async reauth() { if (this.stopped || this.suspended || this.state === "detached" || !this.sock?.open) return; await this.suspend(); await this.resume(); }
   async resume() { this.lifeGen++; this.suspended = false; this.backoff = 0; if (this.sock?.open) this.probe(); else this.connect(); }
   async stop() { this.stopped = true; await this.suspend(); for (const t of [this.electT, this.epochAskT]) if (t) this.o.clock.clearTimeout(t); }
   private send(type: number, body: Uint8Array, epoch = this.curEpoch): number {
@@ -327,7 +337,7 @@ export class RoomClient {
     if (code === "ERR_RELAY_EQUIVOCATION") this.stats.equivocations++; else if (code === "ERR_RELAY_ROLLBACK") this.stats.rollbacks++;
     this.o.hooks.alert(code, detail, capId);
     if (this.state === "detached") return;
-    this.state = "detached"; this.clearTimers(); this.dropInflight(code); this.sock?.close(1000); this.sock = null; this.o.hooks.status();
+    this.state = "detached"; this.clearTimers(); if (this.reconnT) { this.o.clock.clearTimeout(this.reconnT); this.reconnT = null; } this.dropInflight(code); this.sock?.close(1000); this.sock = null; this.o.hooks.status();
   }
 
   private rememberTailEntry(e: W.SequencedEntry) {
@@ -380,7 +390,11 @@ export class RoomClient {
   private async onFrame(msg: Uint8Array) {
     if (this.state === "detached") return;
     let f: W.Frame;
-    try { f = W.decodeFrame(msg); } catch (e) { this.o.hooks.alert("ERR_BAD_FRAME", String(e)); return; }
+    try { f = W.decodeFrame(msg); } catch (e) {
+      // a frame from a relay speaking another wire version: no use retrying (P1-9)
+      if (e instanceof W.WireError && e.code === "UNSUPPORTED_VERSION") return this.detach("UNSUPPORTED_VERSION", String(e));
+      this.o.hooks.alert("ERR_BAD_FRAME", String(e)); return;
+    }
     switch (f.type) {
       case W.FT.AUTH_CHALLENGE: return this.onChallenge(f);
       case W.FT.AUTH_OK: {
@@ -445,6 +459,7 @@ export class RoomClient {
       case W.FT.OP_ACK: return this.onAck(f);
       case W.FT.ERROR: return this.onError(f);
       case W.FT.EPHEMERAL: return this.onEphemeral(f);
+      case W.FT.PEER_GONE: this.o.hooks.peerGone?.(f.body.slice(0, 16)); return;
       case W.FT.STAMP_FANOUT: return this.onStampFanout(f);
       case W.FT.CHECKPOINT_STATUS: { await this.onCkptStatus(f); return this.saveRState(); }
       default: return;
@@ -479,7 +494,10 @@ export class RoomClient {
       const info: CapInfo = { capId: v.leaf.capId, role: v.role, pub: v.leaf.subjectPub, kxPub: v.leaf.subjectKxPub, chain, certs: v.certs };
       // E-A1 (NEG-23): a cap_id keeps the first chain accepted for it; a different one later is refused
       const had = this.caps.get(kh(v.leaf.capId));
-      if (had && (had.chain.length !== chain.length || had.chain.some((c, i) => !eq(c, chain[i])))) {
+      // P0-5: an ADMIN's renewal of a claimed Edit link (a later expiry, nothing else) replaces the accepted chain;
+      // an older one of the same renewals keeps the newer
+      if (had && C.isRenewal(had.chain, chain)) { if (v.leaf.expiresAt <= had.certs[0].expiresAt) return had; }
+      else if (had && (had.chain.length !== chain.length || had.chain.some((c, i) => !eq(c, chain[i])))) {
         this.o.hooks.alert("ERR_UNAUTHORIZED_WRITER", "a second, different chain for an accepted cap_id (E-A1)", v.leaf.capId);
         return had;
       }
@@ -492,6 +510,12 @@ export class RoomClient {
       }
       return info;
     } catch (e) { this.o.hooks.alert("ERR_UNAUTHORIZED_WRITER", `cap chain rejected: ${(e as Error).message}`); return null; }
+  }
+  /** A cap is revoked when any cert of its chain is (a revoked sponsor ends its agents); a cap whose chain this
+   *  device has not seen yet is checked by its own id. */
+  capRevoked(capId: Uint8Array): boolean {
+    const info = this.caps.get(kh(capId));
+    return info ? this.chainRevokedAt(info) !== undefined : this.revoked.has(kh(capId));
   }
   private chainRevokedAt(info: CapInfo): bigint | undefined {
     let at: bigint | undefined;
@@ -761,6 +785,7 @@ export class RoomClient {
 
   private async onAck(f: W.Frame) {
     const a = W.decodeOpAck(f.body);
+    this.quotaAlerted = false;
     if (this.tailRecovery) {
       const r = this.tailRecovery;
       const expected = r.entries[r.next];
@@ -834,6 +859,11 @@ export class RoomClient {
     if (er.code === 7) { this.o.hooks.alert("REVOKED", er.msg); this.state = "detached"; this.o.hooks.status(); return; }
     // E-A9 B12: ERROR 2 (key rejected at AUTH) detaches; no reconnect spin
     if (er.code === 2) { this.detach("KEY_REJECTED", `relay rejected our key: ${er.msg}`); return; }
+    // P1-9: a room the relay does not hold, or a wire version it does not speak, never comes back by reconnecting
+    if (er.code === 9) { this.detach("ROOM_NOT_FOUND", er.msg); return; }
+    if (er.code === 11) { this.detach("UNSUPPORTED_VERSION", er.msg); return; }
+    // room storage full: one alert until an op is sequenced again; the refused ops stay in the outbox
+    if (er.code === 12) { if (!this.quotaAlerted) { this.quotaAlerted = true; this.o.hooks.alert("QUOTA_EXCEEDED", er.msg); } return; }
     this.o.hooks.alert(`RELAY_ERROR_${er.code}`, er.msg);
   }
 
@@ -961,15 +991,17 @@ export class RoomClient {
   }
 
   // ---------- presence and stamps ----------
-  sendPresence(p: W.PresencePlain) {
+  sendPresence(p: W.PresencePlain, now = false) {   // now: a leave goes out at once, past the rate bucket
     const keys = this.keys(this.curEpoch); if (!keys || this.state !== "live") return;
     this.refillTok();
-    if (this.ephTok < 1) {   // over the bucket: keep only the newest presence and send it when a token is back
+    if (now) { this.presPending = null; if (this.presT) { this.o.clock.clearTimeout(this.presT); this.presT = null; } }
+    else if (this.ephTok < 1) {   // over the bucket: keep only the newest presence and send it when a token is back
       this.presPending = p;
       if (!this.presT) this.presT = this.o.clock.setTimeout(() => { this.presT = null; const q = this.presPending; this.presPending = null; if (q) this.sendPresence(q); }, Math.ceil((1 - this.ephTok) * 1000 / EPH_RATE) + 1);
       return;
     }
-    this.ephTok -= 1;
+    this.ephTok = Math.max(0, this.ephTok - 1);
+    this.presPending = null;   // this frame is newer than any held one: the held one must not follow it
     p.lastSeq = this.head.seq; p.chain16 = this.head.hash.slice(0, 16);
     this.send(W.FT.EPHEMERAL, C.sealEphemeral(keys, this.o.roomId, this.o.me.capId, W.encodePresencePlain(p), this.o.hedger));
   }

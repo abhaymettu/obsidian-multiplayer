@@ -12,7 +12,7 @@ No tag or release is cut until every row below passes on the release commit. `sh
 | 2 | `pnpm typecheck` | 0 errors in every workspace |
 | 3 | `pnpm -r --filter '!@obsidian-mp/kill-suite-e2e' test` | core, plugin, agent-peer, kill suite, agent kill suite: 0 failed (the Playwright package runs in row 6) |
 | 4 | `sh scripts/release-gate.sh 4`, the named CI step "v0.2 merge gate suites" | reused-opid-guard, fuzz-loro-import, import-guard-paths, remote-decode-once, kill-11 (four files), kill-metadata-padding, relay-tail-recovery, kill-03: 0 failed |
-| 5 | `sh scripts/pkt3-gate.sh` | `main.js` under 2,200,000 bytes, 0 browser or Electron global patches, plugin source under 3,500 lines; exits 1 when `rg` is missing |
+| 5 | `sh scripts/pkt3-gate.sh` | `main.js` under 2,200,000 bytes, 0 browser or Electron global patches, plugin source under 3,600 lines (3,500 through 0.2.3; 0.2.4 adds the copy table and role map the Web Guest shares, the five P0 fixes and the Add agent flow); exits 1 when `rg` is missing |
 | 6 | 6a `pnpm --filter @obsidian-mp/kill-suite-e2e test:obsidian`, 6b `... test` | real Obsidian and Web Guest suites, each run whatever the other gives: 0 failed |
 | 7 | `pnpm bench:judge`, `pnpm bench:scale` | judge: shadow p99 under 0.5 ms at 500, 5,000 and 50,000 ops, 1 build per doc. scale: creates and metadata changes stay off the full rebuild at 5,000 notes and up |
 

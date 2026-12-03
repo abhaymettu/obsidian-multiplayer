@@ -11,7 +11,8 @@ import { fileURLToPath } from "node:url";
 
 export const E2E_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const REPO = resolve(E2E_DIR, "..", "..", "..");
-export const PLUGIN_DIR = join(REPO, "packages", "plugin");
+// OBMP_PLUGIN_DIR runs a published build (live-prod.spec.ts: the GitHub Release main.js, manifest.json, styles.css).
+export const PLUGIN_DIR = process.env.OBMP_PLUGIN_DIR ?? join(REPO, "packages", "plugin");
 export const OBSIDIAN_VERSION = "1.15.1";
 export const OBSIDIAN_BIN = process.env.OBMP_OBSIDIAN_BIN ?? join(homedir(), ".local/share/obmp/obsidian/squashfs-root/obsidian");
 export const ARTIFACTS = process.env.OBMP_ARTIFACTS ?? join(E2E_DIR, "artifacts");
@@ -166,7 +167,7 @@ async function ensurePlugin(page: Page, vault: string, spec: VaultSpec): Promise
   const pd = join(vault, ".obsidian", "plugins", "multiplayer");
   mkdirSync(pd, { recursive: true });
   for (const f of ["main.js", "manifest.json", "styles.css"]) {
-    if (!existsSync(join(PLUGIN_DIR, f))) throw new Error(`plugin not built: ${f} (run pnpm --filter obsidian-multiplayer build)`);
+    if (!existsSync(join(PLUGIN_DIR, f))) throw new Error(`plugin not built: ${f} (run pnpm --filter @obsidian-mp/plugin build)`);
     cpSync(join(PLUGIN_DIR, f), join(pd, f));
   }
   if (spec.pluginData) writeFileSync(join(pd, "data.json"), JSON.stringify(spec.pluginData));

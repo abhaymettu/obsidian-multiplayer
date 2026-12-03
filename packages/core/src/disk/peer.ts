@@ -53,6 +53,8 @@ export interface DiskHost {
   /** A folder renamed or moved on disk; false when oldRel names no folder of the share. */
   treeMoveFolder?(oldRel: string, rel: string): boolean;
   treeTrash(id: DocId): void;
+  /** P0-1: the share root itself (or a folder above it) was renamed or moved on disk; `rootPath` reads the new root after */
+  rootMoved?(newRoot: string): void;
   isBound(id: DocId): boolean;
   reachable(): boolean; caughtUp(): boolean;
   publishStamp(id: DocId, h128: Uint8Array, fr: Fr): void;
@@ -232,7 +234,22 @@ export class DiskPeer {
   }
   stop() { this.stopWatch?.(); this.stopWatch = null; for (const t of this.repairT.values()) this.h.clock.clearTimeout(t); this.repairT.clear(); for (const x of this.rt.values()) for (const t of [x.settleT, x.flushT, x.holdT]) if (t) this.h.clock.clearTimeout(t); }
 
+  /** the last root move: the per-file renames Obsidian fires after a folder rename are that move, already applied */
+  private moved: { from: string; to: string } | null = null;
   onEvent(ev: { kind: "create" | "modify" | "delete" | "rename"; path: string; oldPath?: string }) {
+    if (ev.kind === "rename" && ev.oldPath && this.h.rootMoved) {
+      const root = this.h.rootPath, old = ev.oldPath;
+      if (old === root || root.startsWith(old + "/")) {
+        const to = ev.path + root.slice(old.length);
+        this.moved = { from: root, to };
+        this.h.rootMoved(to);
+        // a note share's one shadow is named by the note's file name, which a rename changes
+        if (this.h.kind === "note") { const nm = to.slice(to.lastIndexOf("/") + 1); for (const [k, sh] of this.shadows) if (sh.path !== nm) { sh.path = nm; void this.saveShadow(unhex(k)); } }
+        return;
+      }
+      const m = this.moved;
+      if (m && (old === m.from || old.startsWith(m.from + "/")) && ev.path === m.to + old.slice(m.from.length)) return;
+    }
     if (this.h.kind === "folder" && ev.path === this.h.rootPath && ev.kind === "delete") { this.trip("share root is missing"); return; }
     const rel = this.rel(ev.path);
     if (rel === null && !(ev.kind === "rename" && ev.oldPath && this.rel(ev.oldPath) !== null)) return;

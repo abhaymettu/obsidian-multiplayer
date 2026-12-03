@@ -1,7 +1,7 @@
 // AKILL-08 Exfiltration and Web Guest XSS (UNIFIED-SPEC 6.3, AINV-08, D16). Obsidian half: a shared folder with an
 // agent holds a note and a canvas that try every exfiltration path; during 2,000 ms of render in Live Preview, reading
 // view and Canvas plus malicious clicks, the honeypot sees 0 requests, window.__pwn stays undefined, javascript:, data:
-// and obsidian://advanced-uri dispatch nothing; the chip has shape, icon and text at >= 4.5:1; U+202E is a visible pill;
+// and obsidian://advanced-uri dispatch nothing (BUILD-4 C30: the Open in Obsidian chrome never relaxes this); the chip has shape, icon and text at >= 4.5:1; U+202E is a visible pill;
 // Load fires exactly 1 request with no Referer. Mutant rows: noLivePreviewMediaShield, allowAllUriSchemes are caught.
 // Guest half: XSS payloads render as text, 0 CSP violations, the key fragment never leaves the page, agent rows are
 // read-only, bidi pills render, mod-click on blocked schemes opens nothing.
@@ -294,28 +294,13 @@ ptest.describe("guest", () => {
       await expect(page.locator(".cm-content .obmp-bidi").filter({ hasText: "[RLO U+202E]" })).toHaveCount(1);
 
       // mod-click on each blocked scheme opens nothing
+      // Live Preview shows each link as its text alone (g-lp-link); a click and a mod-click on each open nothing
       for (const word of ["js", "data", "adv"]) {
-        const box = await page.locator(".cm-line", { hasText: "[js]" }).evaluate((line, w) => {
-          const at = (line.textContent ?? "").indexOf(`[${w}]`) + 1;
-          if (at < 1) return null;
-          let seen = 0;
-          const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
-          for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-            const len = (n as Text).data.length;
-            if (at < seen + len) {
-              const r = document.createRange();
-              r.setStart(n, at - seen);
-              r.setEnd(n, at - seen + 1);
-              const b = r.getBoundingClientRect();
-              return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
-            }
-            seen += len;
-          }
-          return null;
-        }, word);
-        expect(box, word).not.toBeNull();
+        const a = page.locator(".cm-content .g-lp-link", { hasText: new RegExp(`^${word}$`) }).first();
+        await expect(a, word).toBeVisible();
+        await a.click();
         await page.keyboard.down(process.platform === "darwin" ? "Meta" : "Control");
-        await page.mouse.click(box!.x, box!.y);
+        await a.click();
         await page.keyboard.up(process.platform === "darwin" ? "Meta" : "Control");
       }
       await page.waitForTimeout(500);

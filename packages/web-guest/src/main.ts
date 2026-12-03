@@ -1,5 +1,7 @@
 // Web Guest bootstrap (SPEC 9, 5.13). The fragment was taken into closure scope by /boot.js before
-// anything else ran; it never touches localStorage, sessionStorage, cookies or IndexedDB.
+// anything else ran. The link never reaches localStorage, cookies or IndexedDB; the tab-scoped session (src/session.ts)
+// keeps the opened link in this tab's sessionStorage so a reload returns the same person. localStorage holds only the
+// light or dark choice (obmp-theme).
 import "./obsidian-dom";   // before any shared UI code runs
 import "./guest.css";
 import "../../plugin/src/shared/presence.css";

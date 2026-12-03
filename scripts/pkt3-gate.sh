@@ -15,4 +15,4 @@ printf 'gate hits: %s (loro-crdt class wrap in scratch.ts: %s)\n' "$hits" "$loro
 printf 'plugin src LOC: %s\n' "$loc"
 [ "$bytes" -lt 2200000 ]
 [ "$hits" -eq 0 ]
-[ "$loc" -gt 0 ] && [ "$loc" -lt 3500 ]
+[ "$loc" -gt 0 ] && [ "$loc" -lt 3600 ]

@@ -84,7 +84,11 @@ export interface EngineInternals {
 export const ADOPT_STEP_MS = 5000;
 /** 2.6 pause-violation revoke delay (ADMIN device, after its pause is acknowledged) */
 export const PAUSE_REVOKE_MS = 5000;
+/** presence (5.9): a caret lasts its ttl unless re-sent; an editor re-sends every heartbeat; a received ttl is capped */
+export const PRESENCE_TTL_MS = 30_000, PRESENCE_HEARTBEAT_MS = 10_000, PRESENCE_TTL_MAX_MS = 60_000;
 const sameFr = (a: Array<{ peer: string; counter: number }>, b: Array<{ peer: string; counter: number }>) => a.length === b.length && a.every((f) => b.some((g) => g.peer === f.peer && g.counter === f.counter));
+/** P0-5: the ADMIN device re-signs a claimed Edit link's cert this close to its end, this far out, checking this often */
+export const RENEW_BEFORE_S = 6 * 3600, RENEW_TTL_S = 30 * 86400, RENEW_CHECK_MS = 30 * 60_000;
 /** AINV-05 governor: trip at 20 within 60 s, 300 s silence, throttle at 12 within 30 s */
 export const LOOP_TRIP = 20, LOOP_TRIP_MS = 60_000, LOOP_SILENCE_MS = 300_000, LOOP_THROTTLE = 12, LOOP_THROTTLE_MS = 30_000;
 export type EngineMutant = "noModeRule" | "noPauseHold" | "allowAgentProtectedPaths" | "sponsorOverridesOwner" | "noSponsorCeiling" | "noSponsorCascade" | "noPathJail"
@@ -95,20 +99,34 @@ const frJ = (x: unknown): C.FrontierIds => (Array.isArray(x) ? (x as Array<[stri
 /** B5: an edit link's fragment carries the admission secret in the kEpoch slot and zeros in the linkSeed slot */
 const unopened = (f: W.FragmentBody) => f.role === 3 && !!f.linkSeed && f.linkSeed.every((b) => b === 0);
 /** Claim and open a single-use link's wrap box. The box also holds the link seed, so a spent link derives no cap key
- *  (later rotations wrap to that key). */
-async function claimBox(t: TransportPort, relayUrl: string, f: W.FragmentBody): Promise<{ epoch: number; kEpoch: Uint8Array; linkSeed: Uint8Array }> {
-  const res = await t.http({ method: "GET", url: `${relayUrl.replace(/^ws/, "http")}/v1/box/${b64u(C.linkLookupKey(f.kEpoch))}`, headers: {} });
+ *  (later rotations wrap to that key). The claim is POST /v1/box/{lookup} with the 16-byte `nonce` as its body: the
+ *  relay keeps the box readable to that nonce for 10 min, so a caller that kept the nonce (the Web Guest, in
+ *  sessionStorage) can claim again after a lost response or a closed tab. A network failure is retried once with the
+ *  same nonce. A relay without the POST route (405) is claimed by the single-shot GET. */
+async function claimBox(t: TransportPort, relayUrl: string, f: W.FragmentBody, nonce: Uint8Array): Promise<{ epoch: number; kEpoch: Uint8Array; linkSeed: Uint8Array }> {
+  if (nonce.length !== 16) throw new Error("claim nonce must be 16 bytes");
+  const url = `${relayUrl.replace(/^ws/, "http")}/v1/box/${b64u(C.linkLookupKey(f.kEpoch))}`;
+  const post = () => t.http({ method: "POST", url, headers: { "content-type": "application/octet-stream" }, body: nonce });
+  let res = await post().catch(post);
+  if (res.status === 405) res = await t.http({ method: "GET", url, headers: {} });
   if (res.status !== 200) throw new C.CryptoError("ERR_LINK_SPENT", `box claim status ${res.status}`);
   return C.openLinkBox(f.kEpoch, res.body);
+}
+const newNonce = () => crypto.getRandomValues(new Uint8Array(16));
+/** An expired link says so before any claim: past expiry its box is gone, and the 404 would read as "already used". */
+function refuseExpired(f: W.FragmentBody, nowMs: number): void {
+  for (const c of f.certs) { const x = W.decodeCapCert(c).expiresAt; if (x !== 0n && BigInt(nowMs) >= x * 1000n) throw new C.CryptoError("ERR_LINK_EXPIRED", "link expired"); }
 }
 /** Claim a single-use link once and return it opened (real kEpoch and link seed in the fragment): an opened link
  *  mounts without a claim, so one agent key can serve several engine states (obmp-agent mount, one-shot, mcp). The
  *  opened text is a reusable key until revoked or expired; keep it where the raw key was kept. Other invites come
- *  back unchanged. */
-export async function claimLink(t: TransportPort, relayUrl: string, invite: Invite): Promise<Invite> {
+ *  back unchanged. `nonce` (16 bytes) is the claim nonce of claimBox: a caller that keeps it can claim again within
+ *  10 min. An expired link throws ERR_LINK_EXPIRED before any claim (`nowMs`: the caller's clock). */
+export async function claimLink(t: TransportPort, relayUrl: string, invite: Invite, nonce: Uint8Array = newNonce(), nowMs = Date.now()): Promise<Invite> {
   const inv = C.parseInvite(invite);
   if (inv.kind !== "link" || !unopened(inv.body)) return invite;
-  const opened = await claimBox(t, relayUrl, inv.body);
+  refuseExpired(inv.body, nowMs);
+  const opened = await claimBox(t, relayUrl, inv.body, nonce);
   return "v1." + b64u(W.encodeFragmentBody({ ...inv.body, ...opened }));
 }
 
@@ -121,6 +139,9 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
   const handles = new Map<string, Share>();
   let syncScope: SyncScope | null = o.syncScope ?? null;   // P0-5: what Obsidian Sync syncs (plugin)
   let device: { seed: Uint8Array; kxPriv: Uint8Array; nonceSecret: Uint8Array } | null = null;
+  /** P1-5: this engine's presence session tag (14 bits); holders of one cap are listed apart by it. Drawn outside the
+   *  RandomPort, so seeded test runs keep every other random draw. */
+  const sessionTag = crypto.getRandomValues(new Uint16Array(1))[0] & 0x3fff;
 
   async function key(name: string, n = 32): Promise<Uint8Array> {
     const k = await o.keys.get(name);
@@ -137,11 +158,23 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     await o.keys.set("shares", enc([...list]));
   }
 
+  /** P0-3: two shares never own one path; a root equal to, inside or above a mounted share's root is refused */
+  function refuseOverlap(root: string) {
+    const c = root.replace(/\/+$/, "");
+    for (const h of handles.values()) {
+      const r = h.rec.rootPath;
+      if (c === r || c.startsWith(r + "/") || r.startsWith(c + "/") || c === "") throw new C.CryptoError("ROOT_OVERLAP", `${JSON.stringify(root)} overlaps the share at ${JSON.stringify(r)}`);
+    }
+  }
+
   class Share implements ShareHandle {
     room: RoomClient; docs: DocSet; roomIdB64u: string; role: Role;
     /** bound views per file: Obsidian can open one note in several panes (design-gate plain 16) */
     bound = new Map<string, Set<{ editor: EditorPort; unbind: () => void }>>();
-    presencePeers = new Map<string, { capIdB64u: string; name: string; initials: string; colorIdx: number; shape: number; agent: boolean; path?: string; anchor?: number; head?: number; at: number }>();
+    presencePeers = new Map<string, { capIdB64u: string; name: string; initials: string; colorIdx: number; shape: number; agent: boolean; path?: string; anchor?: number; head?: number; exp: number; at?: W.PresencePlain }>();
+    /** presence upkeep: the sweep fires at the earliest peer expiry; the heartbeat re-sends this device's last editor
+     *  presence so an idle reader outlives the ttl; `mine` is the last presence sent since the last leave */
+    presSweepT: unknown = null; presHbT: unknown = null; presResolveT: unknown = null; mine: { plain: W.PresencePlain; hb: boolean } | null = null;
     persistT: unknown = null;
     rec: ShareRec;
     /** Resolves at the first catch-up of a mounted share (at once for a created or already joined one). Path calls
@@ -224,12 +257,13 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
           emit({ type: "alert", alert: { code: "PEER_ID_COLLISION", roomIdB64u: this.roomIdB64u, detail: "peer id reused remotely; minted a new one" } });
           return peer;
         },
-        localUpdate: (docId, u, meta) => { this.frDirty.add(hex(docId)); if (this.role >= 3) void this.room.submit(C.opPlain(docId, 1, u), W.FT.OP_DELTA, meta); this.schedulePersist(); if (eq(docId, INDEX_DOC_ID)) this.checkFiles(); else this.disk?.onDocChanged(docId, false); },
+        localUpdate: (docId, u, meta) => { this.frDirty.add(hex(docId)); if (this.role >= 3) void this.room.submit(C.opPlain(docId, 1, u), W.FT.OP_DELTA, meta); this.schedulePersist(); if (eq(docId, INDEX_DOC_ID)) this.checkFiles(); else { this.disk?.onDocChanged(docId, false); this.presenceDocChanged(docId); } },
         changed: (id, by) => {
           { const k = hex(id); if (this.docs.docs.has(k)) this.frDirty.add(k); }   // read only for hot docs (drained); a cold doc read on hydration
           this.schedulePersist();
-          if (eq(id, INDEX_DOC_ID)) { this.checkFiles(); if (by !== "localImport") { void Promise.resolve().then(() => { this.moveBeatsDelete(); this.foldTwins(); }); this.scheduleReconcile(); } }
+          if (eq(id, INDEX_DOC_ID)) { this.checkFiles(); this.checkRenewals(); if (by !== "localImport") { void Promise.resolve().then(() => { this.moveBeatsDelete(); this.foldTwins(); }); this.scheduleReconcile(); } }
           else if (by !== "localImport" && by !== "checkout") { this.untrashOnEdit(id); this.disk?.onDocChanged(id, true); }
+          if (!eq(id, INDEX_DOC_ID)) this.presenceDocChanged(id);
         },
       });
     }
@@ -264,8 +298,10 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
           },
           alert: (code, detail, capId) => { emit({ type: "alert", alert: { code, roomIdB64u: this.roomIdB64u, detail, capIdB64u: capId ? b64u(capId) : undefined } }); if (code === "ANCHOR_PRUNED") void this.rejoinAsDiskPeer(); if (code === "ERR_RELAY_ROLLBACK" || code === "ERR_RELAY_EQUIVOCATION") this.disk?.halt(code); },
           unreachable: () => this.rebindNow(),
-          status: () => { if (this.room.state === "offline" || this.room.state === "detached") this.rebindNow(); this.persistKeys(); this.emitStatus(); if (this.room.state === "detached" && this.rec.joined === false) this.joinFailed(new Error("share detached before its first sync")); },
+          status: () => { if (this.room.state === "offline" || this.room.state === "detached") this.rebindNow(); this.presenceOnStatus(); this.armRenew(); this.persistKeys(); this.emitStatus(); if (this.room.state === "detached" && this.rec.joined === false) this.joinFailed(new Error("share detached before its first sync")); },
           presence: (p) => this.onPresence(p.capId, p.plain),
+          // PEER_GONE: every entry of that cap goes (one cap may be listed under several keys)
+          peerGone: (capId) => { const k = b64u(capId); let n = 0; for (const [key, x] of this.presencePeers) if (x.capIdB64u === k) { this.presencePeers.delete(key); n++; } if (n) this.emitPresence(); },
           snapshotDocs: async () => { this.flushReplay(true); while (this.replayWait) await this.replayWait; await this.adoptPending(); return this.docs.allSnapshots(); },
           flush: () => this.flushReplay(),
           settle: async () => { this.flushReplay(true); while (this.replayWait) await this.replayWait; await this.docs.verifyCold(); },
@@ -635,6 +671,16 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     }
     /** this device's leaf cert expiry (unix s; 0: none): a sponsor's agent keys expire no later (2.1) */
     ownCertExpiry(): number { return Number(W.decodeCapCert(this.rec.chain[0]).expiresAt); }
+    /** caps (b64u) the ADMIN renewed: claimed Edit links, revocable past their first 24 h */
+    renewedCaps(): string[] { return (this.docs.index().getMap("renew").keys() as string[]).map((k) => b64u(unhex(k))); }
+    /** P0-5: a holder that keeps its opened link (the Web Guest, in its tab) keeps the renewed chain in it, so the link
+     *  still mounts after the first cert ends. Any other invite comes back unchanged. */
+    renewedLink(invite: Invite): Invite {
+      const inv = C.parseInvite(invite), f = inv.body;
+      if (inv.kind !== "link" || unopened(f) || !eq(W.decodeCapCert(f.certs[0]).capId, this.rec.capId)) return invite;
+      if (f.certs.length === this.rec.chain.length && f.certs.every((c, i) => eq(c, this.rec.chain[i]))) return invite;
+      return "v1." + b64u(W.encodeFragmentBody({ ...f, certs: this.rec.chain }));
+    }
     ownCapIdB64u(): string { return b64u(this.rec.capId); }
     /** own acknowledged kind-1 entries go into the attribution ledger like everyone else's */
     private ledgerOwn(docId: DocId, body: Uint8Array, seq: bigint, given?: Array<{ peer: bigint; from: number; to: number }>) {
@@ -754,6 +800,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         treeMove: (id, rel) => this.treeMove(id, rel),
         treeMoveFolder: (a, b) => this.treeMoveFolder(a, b),
         treeTrash: (id) => this.treeTrash(id),
+        rootMoved: (to) => this.rootMoved(to),
         isBound: (id) => this.bound.has(hex(id)),
         reachable: () => this.room.state !== "offline" && this.room.state !== "detached",
         caughtUp: () => this.room.state === "live",
@@ -859,8 +906,17 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       await this.disk.coldStart().catch((e) => emit({ type: "alert", alert: { code: "DISK_SCAN_FAILED", roomIdB64u: this.roomIdB64u, detail: String((e as Error)?.message ?? e) } }));
       await this.disk.cleanCanaries();   // P0-5: legacy canaries judged, then trashed; none written
     }
+    /** P0-1, P0-2: the root (or a folder above it) moved on disk. Tree, shadows and docs keep their share-relative
+     *  paths; only the vault path the share is mounted at changes. */
+    rootMoved(to: string) {
+      if (!to || to === this.rec.rootPath) return;
+      this.rec.rootPath = to;
+      void saveRec(this.rec);
+      this.emitStatus();
+    }
     /** Offline cold boot: scan after 10 s without a catch-up (ADR-19). */
-    armDiskFallback() { if (this.disk && !this.diskStarted && !this.fallbackT) this.fallbackT = o.clock.setTimeout(() => { this.fallbackT = null; if (this.room.state === "offline") void this.startDisk(); else this.armDiskFallback(); }, 10_000); }
+    /** P0-3: never before a mounted share's first sync, whose kind and tree are still a guess (`rec.joined` false) */
+    armDiskFallback() { if (this.disk && !this.diskStarted && !this.fallbackT) this.fallbackT = o.clock.setTimeout(() => { this.fallbackT = null; if (this.room.state === "offline" && this.rec.joined !== false) void this.startDisk(); else if (!this.diskStarted) this.armDiskFallback(); }, 10_000); }
     scheduleReconcile() {
       if (!this.disk || !this.diskStarted || this.reconcileT) return;
       this.reconcileT = o.clock.setTimeout(() => { this.reconcileT = null; void this.disk?.reconcileTree().catch(() => undefined); }, 50);
@@ -1229,7 +1285,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       const c = C.signCert(this.rec.seed, { roomId: this.rec.roomId, capId, subjectPub: pub, subjectKxPub: kxPub, role, minEpoch: this.room.curEpoch, expiresAt, flags, issuerPub: leaf.subjectPub });
       return [c, ...this.issuerChain()];
     }
-    async makeLink(role: 1 | 3): Promise<string> {
+    async makeLink(role: 1 | 3, origin: string = C.SHARE_ORIGIN): Promise<string> {
       const linkSeed = rnd(o, 32); const lk = C.linkKeys(linkSeed);
       const capId = rnd(o, 16);
       // invite links are temporary access: the minted cert expires 24 h after issuance (B5)
@@ -1244,9 +1300,9 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         const box = C.sealLinkBox(secret, e, kEpoch, linkSeed, o.random);
         const res = await this.room.http("PUT", `/v1/rooms/${this.roomIdB64u}/box/${b64u(C.linkLookupKey(secret))}`, box);
         if (res.status !== 200 && res.status !== 201) throw new Error(`box PUT ${res.status}`);
-        return C.makeLinkUrl(C.SHARE_ORIGIN, this.rec.roomId, { role, epoch: e, kEpoch: secret, linkSeed: new Uint8Array(32), adminPub: this.rec.adminPub, certs });
+        return C.makeLinkUrl(origin, this.rec.roomId, { role, epoch: e, kEpoch: secret, linkSeed: new Uint8Array(32), adminPub: this.rec.adminPub, certs });
       }
-      return C.makeLinkUrl(C.SHARE_ORIGIN, this.rec.roomId, { role, epoch: e, kEpoch, linkSeed, adminPub: this.rec.adminPub, certs });
+      return C.makeLinkUrl(origin, this.rec.roomId, { role, epoch: e, kEpoch, linkSeed, adminPub: this.rec.adminPub, certs });
     }
     async invite(memberKxPub: Uint8Array, memberSignPub: Uint8Array, role: Role): Promise<Invite> {
       const capId = rnd(o, 16); const certs = this.cert(capId, memberSignPub, memberKxPub, role, 0);
@@ -1297,6 +1353,60 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       this.minted.push({ capId, kxPub, expiresAt });
       await o.store.put("minted", this.roomIdB64u, enc(this.minted)).catch(() => undefined);
     }
+    // ---------- Edit-link cert renewal (P0-5) ----------
+    renewT: unknown = null;
+    /** ADMIN device, room live: a renewal check now and every RENEW_CHECK_MS */
+    armRenew() {
+      if (this.role !== 4 || this.room.state !== "live" || this.renewT) return;
+      this.renewT = o.clock.setTimeout(() => { this.renewT = null; void this.renewLinks().catch(() => undefined).finally(() => this.armRenew()); }, this.renewedOnce ? RENEW_CHECK_MS : 0);
+    }
+    private renewedOnce = false;
+    /** A claimed Edit link is one person's cap: its cert, within RENEW_BEFORE_S of its end, is signed again for the same
+     *  cap_id and keys with a later expiry, and written to index map "renew" for the member (and every cache) to take.
+     *  The relay knows a link cap only once it joined (claimed); View links are a shared key and stay 24 h. */
+    async renewLinks() {
+      this.renewedOnce = true;
+      const nowS = BigInt(Math.floor(o.clock.now() / 1000));
+      const due = this.minted.filter((m) => m.expiresAt !== 0n && m.expiresAt > nowS && m.expiresAt - nowS <= BigInt(RENEW_BEFORE_S) && !this.room.revoked.has(hex(m.capId)));
+      if (!due.length) return;
+      const me = C.edPub(this.rec.seed), renew = this.docs.index().getMap("renew");
+      let n = 0;
+      for (const c of await this.room.queryCaps(due.map((m) => m.capId))) {
+        const leaf = c.certs[0], m = due.find((d) => eq(d.capId, leaf.capId));
+        if (!m || leaf.role !== 3 || leaf.flags !== 1 || !eq(leaf.issuerPub, me)) continue;
+        const exp = nowS + BigInt(RENEW_TTL_S);
+        const cert = C.signCert(this.rec.seed, { roomId: this.rec.roomId, capId: leaf.capId, subjectPub: leaf.subjectPub, subjectKxPub: leaf.subjectKxPub, role: 3, minEpoch: leaf.minEpoch, expiresAt: exp, flags: 1, issuerPub: me });
+        const chain = [cert, ...c.chain.slice(1)];
+        if (!C.isRenewal(c.chain, chain) || !this.room.addCap(chain)) continue;
+        renew.set(hex(leaf.capId), cat(...chain));
+        m.expiresAt = exp; n++;
+      }
+      if (!n) return;
+      this.docs.index().commit();
+      await o.store.put("minted", this.roomIdB64u, enc(this.minted)).catch(() => undefined);
+    }
+    private renewSeen = new Map<string, string>();
+    /** Every device: renewals in index map "renew" update the cap cache; this device's own takes the new chain (saved,
+     *  used at the next AUTH and HTTP signature) */
+    checkRenewals() {
+      const m = this.docs.index().getMap("renew");
+      for (const k of m.keys() as string[]) {
+        const v: unknown = m.get(k);
+        if (!(v instanceof Uint8Array) || v.length === 0 || v.length % W.CERT_LEN !== 0 || v.length > 2 * W.CERT_LEN) continue;
+        const tag = hex(v.subarray(0, W.CERT_PAYLOAD_LEN));
+        if (this.renewSeen.get(k) === tag) continue;
+        this.renewSeen.set(k, tag);
+        const chain = [v.slice(0, W.CERT_LEN), ...(v.length > W.CERT_LEN ? [v.slice(W.CERT_LEN)] : [])];
+        this.room.addCap(chain);
+        if (k !== hex(this.rec.capId) || !C.isRenewal(this.rec.chain, chain)) continue;
+        try { C.verifyChain(chain, { roomId: this.rec.roomId, adminPub: this.rec.adminPub }); } catch { continue; }
+        if (W.decodeCapCert(chain[0]).expiresAt <= W.decodeCapCert(this.rec.chain[0]).expiresAt) continue;
+        this.rec.chain = chain; this.room.o.me.chain = chain;
+        void saveRec(this.rec);
+        void this.room.reauth();   // design-gate C40: the live socket would end at the first cert's expiry
+        this.emitStatus();
+      }
+    }
     private nextAdminCap: Uint8Array | undefined;
     /** tag32 of every cap this device knows in the room: chains seen, registered agents, minted records */
     tagTaken(t: number): boolean {
@@ -1304,7 +1414,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       for (const k of Object.keys(this.pol().agents)) if (C.tag32(unhex(k)) === t) return true;
       return C.tag32(this.rec.capId) === t;
     }
-    async makeAgentKey(q: { name: string; slug: string; role?: 1 | 3; expiresInS?: number; mode?: AgentMode }): Promise<AgentKey> {
+    async makeAgentKey(q: { name: string; slug: string; role?: 1 | 3; expiresInS?: number; mode?: AgentMode; origin?: string }): Promise<AgentKey> {
       await this.firstSync;
       if (this.rec.kind !== "folder" && this.rec.kind !== "note") throw new Error("unknown share kind");
       if (!SLUG_RE.test(q.slug)) throw new Error("slug must match [a-z0-9-]{1,32}");
@@ -1352,10 +1462,10 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         const box = C.sealLinkBox(secret, e, kEpoch, linkSeed, o.random);
         const res = await this.room.http("PUT", `/v1/rooms/${this.roomIdB64u}/box/${b64u(C.linkLookupKey(secret))}`, box);
         if (res.status !== 200 && res.status !== 201) throw new Error(`box PUT ${res.status}`);
-        const key = C.makeLinkUrl(C.SHARE_ORIGIN, this.rec.roomId, { role, epoch: e, kEpoch: secret, linkSeed: new Uint8Array(32), adminPub: this.rec.adminPub, certs });
+        const key = C.makeLinkUrl(q.origin ?? C.SHARE_ORIGIN, this.rec.roomId, { role, epoch: e, kEpoch: secret, linkSeed: new Uint8Array(32), adminPub: this.rec.adminPub, certs });
         return { key, capIdB64u: b64u(capId), expiresAt: exp, slug: q.slug, role };
       }
-      const key = C.makeLinkUrl(C.SHARE_ORIGIN, this.rec.roomId, { role, epoch: e, kEpoch, linkSeed, adminPub: this.rec.adminPub, certs });
+      const key = C.makeLinkUrl(q.origin ?? C.SHARE_ORIGIN, this.rec.roomId, { role, epoch: e, kEpoch, linkSeed, adminPub: this.rec.adminPub, certs });
       return { key, capIdB64u: b64u(capId), expiresAt: exp, slug: q.slug, role };
     }
     /** AINV-09: one EPOCH_ROTATE for every cap (the `firstOnlyBatchRevoke` null arm revokes the first only) */
@@ -1484,7 +1594,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     /** presence without a bound editor (agents, Web Guest, CLI) */
     async presence(path: string, p?: PresenceIn): Promise<void> {
       await this.firstSync; const id = this.docIdFor(path, false); await this.docs.ensure(id);
-      this.sendPresence(id, p ?? { anchor: 0, head: 0 });
+      this.sendPresence(id, p ?? { anchor: 0, head: 0 }, false);
     }
     // ---------- attribution ledger (AINV-10) ----------
     ledger: Array<{ doc: string; peer: string; from: number; to: number; cap: string; seq: number }> = [];
@@ -1563,7 +1673,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     private presenceSkip(): boolean {
       const now = o.clock.now();
       for (const p of this.presencePeers.values()) {
-        if (now - p.at >= 30000 || p.agent) continue;
+        if (now >= p.exp || p.agent) continue;
         const c = [...this.room.caps.values()].find((x) => b64u(x.capId) === p.capIdB64u);
         if (c && (c.role === 4 || (c.role === 3 && !C.isAgent(c.certs[0]) && hex(c.capId) < hex(this.rec.capId)))) return true;
       }
@@ -1799,7 +1909,10 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       const entry = { editor, unbind: () => {
         if (done) return; done = true; unsub(); this.docs.unpin(id);
         const set = this.bound.get(k); set?.delete(entry);
-        if (!set || set.size === 0) { this.bound.delete(k); this.disk?.unbound(id); }   // the last pane closed
+        if (!set || set.size === 0) {                                // the last pane closed
+          this.bound.delete(k); this.disk?.unbound(id);
+          if (this.mine?.hb && eq(this.mine.plain.docId, id)) this.leave(true);
+        }
       } };
       const set = this.bound.get(k) ?? new Set(); set.add(entry); this.bound.set(k, set);
       function syncEditor() { const cur = editor.text(), w = want(); if (cur !== w) editor.applyRemote(diffAlgo1(cur, w).map((s) => ({ from: s.pos, to: s.pos + s.del, insert: s.insert })), true); }
@@ -1834,25 +1947,64 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
           const ok = undo.canUndo() && undo.undo(); if (ok) { draft = null; pre = undefined; syncEditor(); } return !!ok;
         },
         redo() { const ok = undo.canRedo() && undo.redo(); if (ok) { draft = null; pre = undefined; syncEditor(); } return !!ok; },
-        presence(p: PresenceIn) { sh().sendPresence(id, p); },
+        // editor offsets include the frontmatter; presence names body positions (a caret inside it: the body start)
+        presence(p: PresenceIn) { const n = prefix()?.length ?? 0; sh().sendPresence(id, n ? { ...p, anchor: Math.max(0, p.anchor - n), head: Math.max(0, p.head - n) } : p, true); },
         unbind() { entry.unbind(); },
         undoManager: undo,
       } as BoundDoc;
     }
-    sendPresence(docId: DocId, p: PresenceIn) {
+    /** `hb`: an editor's caret, re-sent every PRESENCE_HEARTBEAT_MS until leave (agents' one-off presence is not) */
+    sendPresence(docId: DocId, p: PresenceIn, hb: boolean) {
       const text = this.docs.get(docId).getText("body");
       // offsets travel as "after the char at offset-1" (anchor_side 1); offset 0 is the zero id (5.9, B24)
       const idAt = (off: number) => (off > 0 ? text.getCursor(Math.min(off, text.length) - 1)?.pos() : undefined);
       const a = idAt(p.anchor); const h = idAt(p.head);
+      const { nm, initials } = this.presenceId();
+      const plain: W.PresencePlain = { colorIdx: C.presenceIndex(this.rec.capId), shape: C.presenceIndex(this.rec.capId), flags: (p.noCaret ? 4 : 0) | (p.following ? 2 : 0) | (o.agent ? 1 : 0), initials, name: nm, docId,
+        anchorPeer: a ? BigInt(a.peer) : 0n, anchorCounter: a?.counter ?? 0, anchorSide: a ? 1 : 0, headPeer: h ? BigInt(h.peer) : 0n, headCounter: h?.counter ?? 0, ttlMs: PRESENCE_TTL_MS, lastSeq: 0n, chain16: new Uint8Array(16), tag: sessionTag };
+      this.mine = { plain: { ...plain }, hb };
+      this.room.sendPresence(plain);
+      if (hb) this.armHeartbeat(); else this.stopHeartbeat();
+    }
+    private armHeartbeat() {
+      if (this.presHbT) return;
+      this.presHbT = o.clock.setTimeout(() => {
+        this.presHbT = null;
+        if (!this.mine?.hb) return;
+        if (this.room.state === "live") this.room.sendPresence({ ...this.mine.plain });
+        this.armHeartbeat();
+      }, PRESENCE_HEARTBEAT_MS);
+    }
+    private stopHeartbeat() { if (this.presHbT) { o.clock.clearTimeout(this.presHbT); this.presHbT = null; } }
+    /** Tell the room this device's caret is gone: one frame with ttl 0 on the all-0xff doc id, past the rate bucket. A
+     *  0.2.4 receiver drops the entry at once; a 0.2.3 receiver finds no such doc, so no path and no offset, and draws
+     *  no caret (not the zero id: a share holds a doc under it, and 0.2.3 resolves the zero position there to offset 0,
+     *  the top of the note). The heartbeat stops. `forget`: the caret is not coming back (last pane closed, dispose);
+     *  otherwise reannounce() sends it again (page visible, resume). */
+    leave(forget: boolean) {
+      const m = this.mine; if (!m) return;
+      this.stopHeartbeat();
+      if (forget) this.mine = null;
+      this.room.sendPresence({ ...m.plain, flags: m.plain.flags & 1, docId: new Uint8Array(16).fill(0xff), anchorPeer: 0n, anchorCounter: 0, anchorSide: 0, headPeer: 0n, headCounter: 0, ttlMs: 0 }, true);
+    }
+    private presenceId(): { nm: string; initials: string } {
       const name = (o.agent ?? o.deviceName).slice(0, 40);
       const initials = o.initials ? o.initials.replace(/[^\x20-\x7e]/g, "?").slice(0, 3).padEnd(3, " ") : (/^[\x20-\x7e]*$/.test(name) ? name.split(/\s+/).map((w) => w[0] ?? "").join("").replace(/[^A-Za-z]/g, "").slice(0, 3) : "?").padEnd(3, " ");
-      const nameBytes = A(name); let nm = name; while (A(nm).length > 40) nm = nm.slice(0, -1); void nameBytes;
-      this.room.sendPresence({ colorIdx: C.presenceIndex(this.rec.capId), shape: C.presenceIndex(this.rec.capId), flags: (p.following ? 2 : 0) | (o.agent ? 1 : 0), initials, name: nm, docId,
-        anchorPeer: a ? BigInt(a.peer) : 0n, anchorCounter: a?.counter ?? 0, anchorSide: a ? 1 : 0, headPeer: h ? BigInt(h.peer) : 0n, headCounter: h?.counter ?? 0, ttlMs: 30000, lastSeq: 0n, chain16: new Uint8Array(16) });
+      let nm = name; while (A(nm).length > 40) nm = nm.slice(0, -1);
+      return { nm, initials };
     }
-    /** UTF-16 offset of a presence position in a loaded doc, or undefined when the doc or the op is not here. */
+    /** after a leave, this device's caret again (page visible, back from the bfcache or a suspend) */
+    reannounce() { const m = this.mine; if (!m?.hb || this.presHbT) return; if (this.room.state === "live") this.room.sendPresence({ ...m.plain }); this.armHeartbeat(); }
+    /** UTF-16 offset of a presence position in a loaded doc as the editor shows it (BOM and frontmatter first), or
+     *  undefined when the doc or the op is not here. */
     offsetOf(docId: DocId, peer: bigint, counter: number, side: number): number | undefined {
       if (!this.docs.isHot(docId)) return undefined;
+      const path = this.pathForDoc(docId);
+      const n = path === undefined ? 0 : bodyPrefix(this.docs.get(docId), path)?.length ?? 0;
+      const r = this.bodyOffsetOf(docId, peer, counter, side);
+      return r === undefined ? undefined : r + n;
+    }
+    private bodyOffsetOf(docId: DocId, peer: bigint, counter: number, side: number): number | undefined {
       if (peer === 0n && counter === 0) return 0;
       let c: Cursor | undefined;
       try {
@@ -1864,11 +2016,59 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       } catch { return undefined; } finally { c?.free(); }
     }
     onPresence(capId: Uint8Array, p: W.PresencePlain) {
-      const anchor = this.offsetOf(p.docId, p.anchorPeer, p.anchorCounter, p.anchorSide);
-      const head = this.offsetOf(p.docId, p.headPeer, p.headCounter, 1);
-      this.presencePeers.set(b64u(capId), { capIdB64u: b64u(capId), name: p.name, initials: p.initials.trim(), colorIdx: C.presenceIndex(capId), shape: C.presenceIndex(capId), agent: (p.flags & 1) === 1, path: this.pathForDoc(p.docId), anchor, head, at: o.clock.now() });
+      if (this.room.capRevoked(capId)) return;
+      // P1-5: one entry per session of a cap (a 0.2.3 sender sends no tag: one entry per cap)
+      const cap = b64u(capId), key = p.tag === undefined ? cap : `${cap}#${p.tag}`;
+      // ttl 0 is a leave (0.2.4): the entry goes now, not at the sweep; a tagged leave drops only its own session, an
+      // untagged one every session of the cap
+      if (p.ttlMs === 0) {
+        let gone = this.presencePeers.delete(key);
+        if (p.tag === undefined) for (const [k, x] of [...this.presencePeers]) if (x.capIdB64u === cap) gone = this.presencePeers.delete(k) || gone;
+        if (gone) this.emitPresence();
+        return;
+      }
+      // flags bit 2: a view that never had focus, listed with no caret (0.2.4; a 0.2.3 sender leaves it 0)
+      const at = (p.flags & 4) === 0 ? p : undefined;
+      const { anchor, head } = this.resolvePresence(at);
+      this.presencePeers.set(key, { capIdB64u: cap, name: p.name, initials: p.initials.trim(), colorIdx: C.presenceIndex(capId), shape: C.presenceIndex(capId), agent: (p.flags & 1) === 1, path: this.pathForDoc(p.docId), anchor, head, exp: o.clock.now() + Math.min(p.ttlMs, PRESENCE_TTL_MAX_MS), at });
+      this.emitPresence();
+    }
+    /** offsets of a held caret in the doc as it is now: the frame carries op ids, so a caret follows edits around it */
+    private resolvePresence(at: W.PresencePlain | undefined): { anchor?: number; head?: number } {
+      if (!at) return {};
+      return { anchor: this.offsetOf(at.docId, at.anchorPeer, at.anchorCounter, at.anchorSide), head: this.offsetOf(at.docId, at.headPeer, at.headCounter, 1) };
+    }
+    /** A doc changed: carets held on it move with the text (re-resolved and emitted at most every 100 ms). */
+    presenceDocChanged(id: DocId) {
+      if (this.presResolveT) return;
+      let on = false; for (const x of this.presencePeers.values()) if (x.at && eq(x.at.docId, id)) { on = true; break; }
+      if (!on) return;
+      this.presResolveT = o.clock.setTimeout(() => {
+        this.presResolveT = null;
+        let moved = false;
+        for (const x of this.presencePeers.values()) {
+          const r = this.resolvePresence(x.at);
+          if (r.anchor !== x.anchor || r.head !== x.head) { x.anchor = r.anchor; x.head = r.head; moved = true; }
+        }
+        if (moved) this.emitPresence();
+      }, 100);
+    }
+    /** Offline or detached, this device cannot see who is here: the list empties. Live, a revoked cap's entry goes. */
+    presenceOnStatus() {
+      const before = this.presencePeers.size;
+      if (this.room.state === "offline" || this.room.state === "detached") this.presencePeers.clear();
+      else for (const [k, x] of [...this.presencePeers]) if (this.room.capRevoked(unb64u(x.capIdB64u))) this.presencePeers.delete(k);
+      if (this.presencePeers.size !== before) this.emitPresence();
+    }
+    /** Drop expired entries, emit the rest, and arm the sweep for the next expiry: a peer whose frames stop goes at
+     *  its ttl even when no other presence frame ever arrives. */
+    emitPresence() {
       const now = o.clock.now();
-      emit({ type: "presence", roomIdB64u: this.roomIdB64u, peers: [...this.presencePeers.values()].filter((x) => now - x.at < 30000).map(({ at: _a, ...rest }) => rest) });
+      for (const [k, x] of this.presencePeers) if (x.exp <= now) this.presencePeers.delete(k);
+      if (this.presSweepT) { o.clock.clearTimeout(this.presSweepT); this.presSweepT = null; }
+      let next = Infinity; for (const x of this.presencePeers.values()) next = Math.min(next, x.exp);
+      if (next !== Infinity) this.presSweepT = o.clock.setTimeout(() => { this.presSweepT = null; this.emitPresence(); }, next - now + 1);
+      emit({ type: "presence", roomIdB64u: this.roomIdB64u, peers: [...this.presencePeers.values()].map(({ exp: _e, at: _a, ...rest }) => rest) });
     }
     /** An agent edit on the file's projected text (the bytes `read` returns): splices (Unicode scalar positions) apply
      *  right to left onto the projection, then the result goes in through the kind's ingest (E-A9 B3: ALGO = 1 for text
@@ -2036,6 +2236,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
   const engine: Engine = {
     async createShare(rootPath, kind) {
       await ready;
+      refuseOverlap(rootPath);
       const d = await dev();
       const kRoot = rnd(o, 32); const roomId = C.roomIdFromRoot(kRoot); const adminPub = C.edPub(d.seed);
       const capId = rnd(o, 16);
@@ -2053,19 +2254,21 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       s.room.connect();
       return s;
     },
-    async mountShare(invite, rootPath) {
+    async mountShare(invite, rootPath, mo) {
       await ready;
       const d = await dev();
       const inv = C.parseInvite(invite);
       const f = inv.body;
       const leaf = W.decodeCapCert(f.certs[0]);
       const roomId = leaf.roomId;
+      refuseExpired(f, o.clock.now());
       C.verifyChain(f.certs, { roomId, adminPub: f.adminPub, entryTsMs: BigInt(o.clock.now()) });
       // the outer role byte is not covered by any signature: the leaf cert's role is the role (design-gate plain 8)
       if (f.role !== leaf.role) throw new Error("link role does not match its cert");
       const existing = handles.get(b64u(roomId)); if (existing) return existing;
+      refuseOverlap(rootPath);   // before the claim: a refused mount leaves a single-use link unspent
       let epoch = f.epoch, kEpoch = f.kEpoch, linkSeed = f.linkSeed;
-      if (inv.kind === "link" && unopened(f)) ({ epoch, kEpoch, linkSeed } = await claimBox(o.transport, o.relayUrl, f));
+      if (inv.kind === "link" && unopened(f)) ({ epoch, kEpoch, linkSeed } = await claimBox(o.transport, o.relayUrl, f, mo?.claimNonce ?? rnd(o, 16)));
       let seed = d.seed, kxPriv = d.kxPriv;
       if (inv.kind === "link") { const lk = C.linkKeys(linkSeed!); seed = lk.signSeed; kxPriv = lk.kxPriv; if (!eq(lk.pub, leaf.subjectPub)) throw new Error("link seed does not match its cert"); }
       else if (!eq(C.edPub(d.seed), leaf.subjectPub)) throw new Error("invite was issued to another device key");
@@ -2077,11 +2280,14 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       return s;
     },
     shares() { return [...handles.values()]; },
-    async suspend(o?: { drainMs?: number }) { await ready; for (const s of handles.values()) { await s.persistDocs().catch(() => undefined); await s.room.suspend(o); } },
-    async resume() { await ready; for (const s of handles.values()) await s.room.resume(); },
+    async suspend(o?: { drainMs?: number }) { await ready; for (const s of handles.values()) { s.leave(false); await s.persistDocs().catch(() => undefined); await s.room.suspend(o); } },
+    // Web Guest hidden, pagehide or beforeunload: every share sends its leave now, with no await before the sends; the
+    // socket stays (a hidden tab keeps syncing) and resume() announces the caret again
+    leave() { for (const s of handles.values()) s.leave(false); },
+    async resume() { await ready; for (const s of handles.values()) { await s.room.resume(); s.reannounce(); } },
     async setSyncScope(s) { syncScope = s; for (const h of handles.values()) h.applyDual(); },
     setName(name, initials) { o.deviceName = name; o.initials = initials; },
-    async dispose() { for (const s of handles.values()) { s.disk?.stop(); for (const t of [s.reconcileT, s.fallbackT, s.persistT, s.expiryT]) if (t) o.clock.clearTimeout(t); await s.persistDocs().catch(() => undefined); await s.room.stop(); s.docs.free(); } handles.clear(); },
+    async dispose() { for (const s of handles.values()) { s.disk?.stop(); s.leave(true); for (const t of [s.reconcileT, s.fallbackT, s.persistT, s.expiryT, s.presSweepT, s.presResolveT, s.renewT]) if (t) o.clock.clearTimeout(t); await s.persistDocs().catch(() => undefined); await s.room.stop(); s.docs.free(); } handles.clear(); },
     on(ev, cb) { listeners[ev].add(cb); return () => listeners[ev].delete(cb); },
   };
 

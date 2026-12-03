@@ -1,7 +1,7 @@
 // Node peers for the e2e suite: real @obsidian-mp/core engines (hosts, humans, agents) on the relay,
 // with in-memory key/store ports and a text-only EditorPort.
 import { createEngine } from "@obsidian-mp/core";
-import type { BoundDoc, EditorPort, Engine, EngineEvent, EngineOptions, KeyPort, ShareHandle, TextDelta } from "@obsidian-mp/core";
+import type { BoundDoc, DiskPort, EditorPort, Engine, EngineEvent, EngineOptions, KeyPort, ShareHandle, TextDelta } from "@obsidian-mp/core";
 import { randomFillSync } from "node:crypto";
 import { memoryKeyPort, memoryStorePort, wsBase } from "../../../../packages/plugin/src/shared/net";
 import { fetchTransport } from "../../../../packages/web-guest/src/http";
@@ -17,6 +17,8 @@ export interface PeerOpts {
   fill?: (b: Uint8Array) => void;
   /** device keys preset (a member joining by invite holds its own device:sign / device:kx) */
   keys?: KeyPort;
+  /** a vault on disk (folder shares whose files are written, renamed or deleted outside the editor) */
+  disk?: DiskPort;
 }
 
 export class TextEditor implements EditorPort {
@@ -59,6 +61,7 @@ export class NodePeer {
   constructor(readonly o: PeerOpts) {
     const opts: EngineOptions = {
       transport: fetchTransport(),
+      disk: o.disk,
       keys: o.keys ?? memoryKeyPort(),
       store: this.store,
       clock: { now: () => Date.now(), setTimeout: (f, ms) => setTimeout(f, ms), clearTimeout: (h) => clearTimeout(h as NodeJS.Timeout) },

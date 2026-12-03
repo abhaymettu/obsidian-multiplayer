@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { ARTIFACTS, openFile } from "./fixtures/obsidian";
 import { startRelay, freePort } from "./fixtures/relay";
 import { startGuestServer } from "./fixtures/guest-server";
-import { SHARE_ORIGIN } from "./fixtures/guest-scene";
+import { SHARE_ORIGIN, gotoGuest } from "./fixtures/guest-scene";
 
 const FLUSH_MAX = 5000;
 const OUT = join(ARTIFACTS, "live");
@@ -78,7 +78,7 @@ test("@obsidian live two-peer: Obsidian and the Web Guest co-edit one note throu
 
     const ctx = await browser.newContext({ viewport: { width: 1100, height: 720 } });
     const gp = await ctx.newPage();
-    await gp.goto(link.replace(SHARE_ORIGIN, guest.origin).replace("#", "?obmp-test#"));
+    await gotoGuest(gp, link.replace(SHARE_ORIGIN, guest.origin).replace("#", "?obmp-test#"));
     await expect(gp.locator(".g-status")).toHaveText("Live", { timeout: 20_000 });
     await expect(gp.locator(".cm-content")).toContainText("One note, two people, live.");
 

@@ -19,9 +19,11 @@ export interface Room {
   prunedThrough: bigint; trimThrough: bigint; chainAt: Map<bigint, Uint8Array>; presigned: Map<string, number>;
   /** B5 single-use edit-link boxes: lookup key hex to sealed box, burned on first claim */
   boxes: Map<string, Uint8Array>;
+  /** P1-7 nonce claims: lookup key to the claiming nonce (hex), claim time and box, readable to that nonce for 10 min */
+  boxClaims: Map<string, { nonce: string; at: number; body: Uint8Array }>;
 }
 interface Conn {
-  id: number; room: Room; authed: boolean; capId?: Uint8Array; role: number; chain: Uint8Array[]; sentCaps: Set<string>;
+  id: number; room: Room; authed: boolean; capId?: Uint8Array; role: number; chain: Uint8Array[]; sentCaps: Set<string>; expS?: bigint;
   open: boolean; deliver: (f: Uint8Array) => void; kill: (code: number) => void; opTokens: number; ephTokens: number; lastRefill: number;
   /** E-A1 leaf flags bit 1, and the leaf's issuer (admin_pub for a length-1 chain): the relay's per-sponsor limits */
   isAgent?: boolean; sponsor?: string;
@@ -87,12 +89,12 @@ export class MemRelay {
     const conn: Conn = {
       id: this.nextId++, room, authed: false, role: 0, chain: [], sentCaps: new Set(), open: true,
       deliver: (f) => { for (const g of this.outFilter(conn.id, room.roomId, f)) client._recv(g); },
-      kill: (code) => { if (!conn.open) return; conn.open = false; this.conns.delete(conn); client._closed(code); },
+      kill: (code) => { if (!conn.open) return; conn.open = false; this.conns.delete(conn); this.left(conn); client._closed(code); },
       opTokens: 120, ephTokens: 60, lastRefill: this.now(),
     };
     this.conns.add(conn);
     onClientSend((f) => { if (conn.open) this.onFrame(conn, f); });
-    onClientClose(() => { conn.open = false; this.conns.delete(conn); });
+    onClientClose(() => { if (!conn.open) return; conn.open = false; this.conns.delete(conn); this.left(conn); });
     const nonce = new Uint8Array(32); this.random(nonce);
     (conn as Conn & { nonce: Uint8Array }).nonce = nonce;
     conn.deliver(W.encodeFrame(W.FT.AUTH_CHALLENGE, room.curEpoch, W.encodeAuthChallenge({
@@ -102,6 +104,14 @@ export class MemRelay {
     return client;
   }
 
+  /** PEER_GONE (0.2.4): the last authed socket of a cap left the room; the other authed sockets are told */
+  private left(c: Conn) {
+    if (!c.authed || !c.capId) return;
+    const k = key(c.capId);
+    const peers = [...this.conns].filter((o) => o.room === c.room && o.authed);
+    if (peers.some((o) => key(o.capId!) === k)) return;
+    for (const o of peers) this.send(o, W.FT.PEER_GONE, c.capId);
+  }
   private send(c: Conn, type: number, body: Uint8Array, reqId = 0, epoch = c.room.curEpoch) { if (c.open) c.deliver(W.encodeFrame(type, epoch, body, reqId)); }
   private error(c: Conn, code: number, msg: string, reqId = 0) {
     this.stats.errors.push({ code, connId: c.id });
@@ -123,6 +133,9 @@ export class MemRelay {
       this.error(c, code, "bad frame", reqId); return;
     }
     if (!c.authed) { if (f.type !== W.FT.AUTH_RESPONSE) { c.kill(1002); return; } this.onAuth(c, f); return; }
+    // ws.rs: a live socket ends with ERROR 2 at the earliest expiry of the chain it authenticated with (the real relay
+    // on a timer; here at the socket's next frame, and an idle client PINGs within PING_IDLE_MS)
+    if (c.expS !== undefined && BigInt(Math.floor(this.now() / 1000)) >= c.expS) { this.error(c, ERR.AUTH_FAILED, "expired"); c.kill(4000 + ERR.AUTH_FAILED); return; }
     try { this.dispatch(c, f); }
     catch (e) { this.error(c, e instanceof W.WireError && e.code === "FRAME_TOO_LARGE" ? ERR.TOO_LARGE : ERR.BAD_FRAME, String((e as Error).message ?? e), f.requestId); }
   }
@@ -143,7 +156,9 @@ export class MemRelay {
     if (!C.edVerify(v.leaf.subjectPub, C.authProofMsg(room.roomId, nonce, room.curEpoch), a.proofSig)) { this.error(c, ERR.AUTH_FAILED, "proof"); return; }
     // NEG-23: the first chain stored for a cap_id is the only one it joins with (E-A1 conflicting chain, ERROR 2)
     const known0 = room.caps.get(key(v.leaf.capId));
-    if (known0 && (known0.length !== a.certs.length || known0.some((x, i) => !eq(x, a.certs[i]!)))) { this.error(c, ERR.AUTH_FAILED, "conflicting chain"); return; }
+    // P0-5: an ADMIN's renewal of a claimed Edit link (only a later expiry differs) is taken and stored
+    const renewal = !!known0 && C.isRenewal(known0, a.certs) && v.leaf.expiresAt > W.decodeCapCert(known0[0]!).expiresAt;
+    if (known0 && !renewal && (known0.length !== a.certs.length || known0.some((x, i) => !eq(x, a.certs[i]!)))) { this.error(c, ERR.AUTH_FAILED, "conflicting chain"); return; }
     const isAgent = (v.leaf.flags & 2) !== 0;
     const sponsor = key(a.certs.length === 1 ? room.adminPub : v.leaf.issuerPub);
     // E-A2: at most agentSocketsPerSponsor live agent sockets per sponsor (ERROR 12)
@@ -156,6 +171,7 @@ export class MemRelay {
     if (sponsored && tags.has(tg) && tags.get(tg) !== key(v.leaf.capId)) { this.error(c, ERR.AUTH_FAILED, "peer tag collision"); return; }
     if (!tags.has(tg)) tags.set(tg, key(v.leaf.capId));
     c.authed = true; c.capId = v.leaf.capId; c.role = v.role; c.chain = a.certs; c.isAgent = isAgent; c.sponsor = sponsor;
+    for (const cert of v.certs) if (cert.expiresAt !== 0n && (c.expS === undefined || cert.expiresAt < c.expS)) c.expS = cert.expiresAt;
     room.caps.set(key(v.leaf.capId), a.certs);
     // plan
     let plan = 1;
@@ -442,6 +458,18 @@ export class MemRelay {
       }
       return json(404, { error: "LINK_SPENT" });
     }
+    if (boxGet && req.method === "POST") {
+      // P1-7 nonce claim: the first POST claims; the same nonce reads the box again for 10 min, any other gets 404
+      if (!req.body || req.body.length !== 16) return json(400, {});
+      const n = key(req.body), lk = boxGet[1]!;
+      for (const room of this.rooms.values()) {
+        const b = room.boxes.get(lk);
+        if (b) { room.boxes.delete(lk); room.boxClaims.set(lk, { nonce: n, at: this.now(), body: b }); return { status: 200, headers: { "content-type": "application/octet-stream" }, body: b }; }
+        const cl = room.boxClaims.get(lk);
+        if (cl && cl.nonce === n && this.now() < cl.at + 600_000) return { status: 200, headers: { "content-type": "application/octet-stream" }, body: cl.body };
+      }
+      return json(404, { error: "LINK_SPENT" });
+    }
     const blobM = /^\/v1\/blob\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)$/.exec(p);
     if (blobM) {
       const room = this.rooms.get(blobM[1]); if (!room) return json(404, {});
@@ -517,14 +545,14 @@ export class MemRelay {
     return {
       roomId, adminPub, curEpoch: 0, headSeq: 0n, headHash: zeros(32), log: [], opIds: new Map(), revoked: new Map(), caps: new Map(), ckpts: new Map(),
       active: null, prevVerified: null, stamps: new Map(), blobs: new Map(), ckptBlobs: new Map(), lastRecordHash: zeros(32), prunedThrough: 0n, trimThrough: 0n,
-      chainAt: new Map([[0n, zeros(32)]]), presigned: new Map(), boxes: new Map(),
+      chainAt: new Map([[0n, zeros(32)]]), presigned: new Map(), boxes: new Map(), boxClaims: new Map(),
     };
   }
   room(roomB64u: string): Room | undefined { return this.rooms.get(roomB64u); }
   /** Deep copy of a room for rollback simulations. */
   snapshotRoom(roomB64u: string): Room {
     const r = this.rooms.get(roomB64u)!;
-    return { ...r, log: [...r.log], opIds: new Map(r.opIds), revoked: new Map(r.revoked), caps: new Map(r.caps), ckpts: new Map(r.ckpts), stamps: new Map(r.stamps), chainAt: new Map(r.chainAt), blobs: new Map(r.blobs), ckptBlobs: new Map(r.ckptBlobs), presigned: new Map(r.presigned), boxes: new Map(r.boxes) };
+    return { ...r, log: [...r.log], opIds: new Map(r.opIds), revoked: new Map(r.revoked), caps: new Map(r.caps), ckpts: new Map(r.ckpts), stamps: new Map(r.stamps), chainAt: new Map(r.chainAt), blobs: new Map(r.blobs), ckptBlobs: new Map(r.ckptBlobs), presigned: new Map(r.presigned), boxes: new Map(r.boxes), boxClaims: new Map(r.boxClaims) };
   }
   restoreRoom(roomB64u: string, r: Room) { this.rooms.set(roomB64u, r); for (const c of this.conns) if (b64u(c.room.roomId) === roomB64u) c.room = r; }
   dropAll(roomB64u?: string) { for (const c of [...this.conns]) if (!roomB64u || b64u(c.room.roomId) === roomB64u) c.kill(1006); }

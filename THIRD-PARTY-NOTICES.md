@@ -27,6 +27,7 @@ The plugin uses Obsidian's own CodeMirror and does not bundle it. The web guest 
 | `@codemirror/language` | 6.13.1 |
 | `@codemirror/commands` | 6.11.2 |
 | `@codemirror/lang-markdown` | 6.5.3 |
+| `crelt` | 1.0.7 |
 | `@lezer/common` | 1.5.7 |
 | `@lezer/highlight` | 1.2.5 |
 | `@lezer/lr` | 1.4.13 |

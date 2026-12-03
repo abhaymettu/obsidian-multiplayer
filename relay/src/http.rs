@@ -48,7 +48,7 @@ pub fn router(sh: Arc<Shared>) -> Router {
         .route("/v1/rooms", post(create_room))
         .route("/v1/rooms/{room}/checkpoints/{id}", put(put_ckpt).get(get_ckpt))
         .route("/v1/rooms/{room}/box/{lookup}", put(put_box))
-        .route("/v1/box/{lookup}", get(get_box))
+        .route("/v1/box/{lookup}", get(get_box).post(post_box))
         .route("/v1/rooms/{room}/blobs/presign-put", post(presign_put))
         .route("/v1/rooms/{room}/blobs/presign-get", post(presign_get))
         .route("/v1/blob/{room}/{blob}", put(put_blob).get(get_blob))
@@ -163,10 +163,10 @@ async fn authn(sh: &Arc<Shared>, method: &Method, uri: &Uri, headers: &HeaderMap
     if !sig::verify(&leaf.subject_pub, &msg, sigb[..].try_into().unwrap()) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    // NEG-23 over HTTP: the first chain stored for a cap_id is the only one it acts with.
+    // NEG-23 over HTTP: the first chain stored for a cap_id is the only one it acts with, or its renewal (P0-5).
     let (sh2, cap) = (sh.clone(), wire::a16(&cap_id));
     let stored = tokio::task::spawn_blocking(move || sh2.with_reader(|c| store::cap_chain(c, &room, &cap).ok().flatten()).flatten()).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if stored.is_some_and(|c| c[..] != chain_b[..]) {
+    if stored.is_some_and(|c| c[..] != chain_b[..] && !sig::renews(&c, &chain_b)) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     {
@@ -359,6 +359,27 @@ async fn get_box(State(sh): State<Arc<Shared>>, Path(lookup): Path<String>) -> R
             [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
             b,
         ).into_response(),
+        Ok(None) => json(StatusCode::NOT_FOUND, "{\"error\":\"LINK_SPENT\"}".into()),
+        Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// P1-7 claim by nonce: the body is the client's 16-byte nonce (`application/octet-stream`). The first POST claims the
+/// box for that nonce; the same nonce reads the same bytes again for 10 min (a lost response or a reloaded tab); any
+/// other nonce, a GET, or the same nonce later gets 404.
+async fn post_box(State(sh): State<Arc<Shared>>, Path(lookup): Path<String>, body: Body) -> R {
+    let Some(lk) = b64d(&lookup).filter(|v| v.len() == 16) else { return status(StatusCode::BAD_REQUEST) };
+    let Ok(nonce) = axum::body::to_bytes(body, 64).await else { return status(StatusCode::BAD_REQUEST) };
+    if nonce.len() != 16 {
+        return status(StatusCode::BAD_REQUEST);
+    }
+    let now = sh.clock.now_ms();
+    let got = {
+        let mut db = sh.db.lock().unwrap();
+        store::box_claim_nonce(&mut db, &lk, &nonce, now)
+    };
+    match got {
+        Ok(Some(b)) => (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/octet-stream")], b).into_response(),
         Ok(None) => json(StatusCode::NOT_FOUND, "{\"error\":\"LINK_SPENT\"}".into()),
         Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR),
     }

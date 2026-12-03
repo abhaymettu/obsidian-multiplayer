@@ -2,7 +2,7 @@
 
 From nothing to an agent editing a note next to you, then paused, rolled back and revoked. About five minutes.
 
-You need Obsidian 1.11.4 or newer on desktop, Node 22 or newer, and one of Claude Code, Cursor or Codex.
+You need Obsidian 1.11.4 or newer, a computer with Node 24.22 or newer for the agent, and one of Claude Code, Cursor or Codex.
 
 ## 1. Install the plugin
 
@@ -12,11 +12,11 @@ Use any of the three paths in the [README](../README.md#install-the-plugin). The
 
 ```sh
 node --version                  # v22 or newer
-npm install -g obmp-agent
+npm install -g github:abhaymettu/obmp-agent
 obmp-agent help
 ```
 
-`obmp-agent` is plain JavaScript plus Loro's WebAssembly build. No compiler, no `node-gyp`.
+`obmp-agent` is plain JavaScript plus Loro's WebAssembly build. No compiler, no `node-gyp`. Source and issues: [github.com/abhaymettu/obmp-agent](https://github.com/abhaymettu/obmp-agent).
 
 ## 3. Share a folder
 

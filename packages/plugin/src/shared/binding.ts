@@ -40,7 +40,16 @@ export interface BindingOptions {
   fenceGuard?: boolean;
   dark?: () => boolean;
   now?: () => number;
+  /** The shared file this view shows (Obsidian: room and vault path). Panes of one file forward a change once. */
+  key?: string;
 }
+
+/** Split view (live 2026-12-02): Obsidian mirrors an edit in one pane into every other source pane of that file. Its
+ *  MarkdownView debounces onInternalDataChange by 10 ms, then each other pane's editor set() diffs its text to the edited
+ *  pane's and dispatches one userEvent "set" transaction, so a mirror can come late and batch several keystrokes. Each
+ *  pane's binding forwarded it, and the share got duplicates the host never showed. A "set" that leaves a pane equal
+ *  to another live pane of the same file is that mirror: the change is already in the share. Live bindings per file key. */
+const panesOf = new Map<string, Set<RemoteBinding>>();
 
 export interface FlushStat {
   t: number;
@@ -59,6 +68,8 @@ export class RemoteBinding {
   pending: ChangeSet | null = null;
   peers: PeerView[] = [];
   following: string | null = null;
+  /** the editor has had focus: from then on its selection is a caret others see */
+  private placed = false;
   readonly stats: FlushStat[] = [];
   private calls: number[] = [];
   private scheduled: Mode = "idle";
@@ -98,6 +109,16 @@ export class RemoteBinding {
 
   attach(view: EditorView): void {
     this.view = view;
+    const key = this.opts.key;
+    if (key) panesOf.set(key, (panesOf.get(key) ?? new Set()).add(this));
+  }
+
+  /** A "set" that makes this pane match another pane of the same file: Obsidian's mirror of that pane's edit. */
+  private isMirror(tr: Transaction): boolean {
+    const key = this.opts.key;
+    if (!key || !tr.isUserEvent("set")) return false;
+    for (const b of panesOf.get(key) ?? []) if (b !== this && b.view && b.view.state.doc.eq(tr.state.doc)) return true;
+    return false;
   }
 
   setBound(b: BoundDoc): void {
@@ -246,10 +267,12 @@ export class RemoteBinding {
   }
 
   private peersRaf: number | null = null;
+  private peersWin: Window | null = null;
   private peersFrame(): void {
     const view = this.view;
     if (!view || this.peersRaf != null) return;
     const win = view.dom.ownerDocument.defaultView ?? window;
+    this.peersWin = win;
     this.peersRaf = win.requestAnimationFrame(() => {
       this.peersRaf = null;
       if (!this.view || !this.peersDirty) return;
@@ -399,7 +422,7 @@ export class RemoteBinding {
 
   /** Local transaction from the update listener. */
   onLocal(tr: Transaction): void {
-    if (!tr.docChanged || tr.annotation(mpRemote)) return;
+    if (!tr.docChanged || tr.annotation(mpRemote) || this.isMirror(tr)) return;
     let L = tr.changes;
     if (this.ghost) this.ghost = { pos: L.mapPos(this.ghost.pos, 1), text: this.ghost.text };
     if (this.pending) {
@@ -436,7 +459,9 @@ export class RemoteBinding {
       if (!v || !this.bound) return;
       const sel = v.state.selection.main;
       const map = (x: number) => (this.pending ? this.pending.mapPos(x, 1) : x);
-      this.bound.presence({ anchor: map(sel.anchor), head: map(sel.head), following: this.following ?? undefined });
+      // a view that never had focus has no caret of its own (its selection is 0): listed, no caret drawn (P1-4)
+      if (!this.placed && v.hasFocus) this.placed = true;
+      this.bound.presence({ anchor: map(sel.anchor), head: map(sel.head), following: this.following ?? undefined, ...(this.placed ? {} : { noCaret: true }) });
     }, PRESENCE_THROTTLE_MS);
   }
 
@@ -453,8 +478,11 @@ export class RemoteBinding {
     this.cancel();
     if (this.presenceTimer != null) window.clearTimeout(this.presenceTimer as number);
     if (this.agentCaretTimer != null) window.clearTimeout(this.agentCaretTimer);
+    if (this.peersRaf != null) { this.peersWin?.cancelAnimationFrame(this.peersRaf); this.peersRaf = null; }
     this.bound?.unbind();
     this.bound = null;
+    const key = this.opts.key, panes = key ? panesOf.get(key) : undefined;
+    if (panes?.delete(this) && !panes.size) panesOf.delete(key!);
     this.view = null;
   }
 }
@@ -699,22 +727,24 @@ function buildDecorations(view: EditorView, b: RemoteBinding, self: unknown): De
   return Decoration.set(ranges, true);
 }
 
-/** Badges near the right edge open to the left so they are never clipped (measure pass, no layout writes in read). */
+/** Badges near the right edge open to the left, and badges that would rise past the top edge (line 1 with no top
+ *  padding, inline title off) open below the caret, so they are never clipped (measure pass, no layout writes in read). */
 const flipMeasure = {
   key: "obmp-flip",
   read(view: EditorView) {
-    const edge = view.scrollDOM.getBoundingClientRect().right - 4;
-    const out: Array<[HTMLElement, boolean]> = [];
+    const box = view.scrollDOM.getBoundingClientRect();
+    const edge = box.right - 4, top = box.top + 2;
+    const out: Array<[HTMLElement, boolean, boolean]> = [];
     view.contentDOM.querySelectorAll<HTMLElement>(".obmp-caret").forEach((c) => {
       const badge = c.querySelector<HTMLElement>(".obmp-caret-badge");
       if (!badge) return;
-      const left = c.getBoundingClientRect().left;
-      out.push([c, left + badge.offsetWidth > edge]);
+      const r = c.getBoundingClientRect();
+      out.push([c, r.left + badge.offsetWidth > edge, r.top - badge.offsetHeight < top]);
     });
     return out;
   },
-  write(out: Array<[HTMLElement, boolean]>) {
-    for (const [c, flip] of out) c.classList.toggle("obmp-flip", flip);
+  write(out: Array<[HTMLElement, boolean, boolean]>) {
+    for (const [c, flip, below] of out) { c.classList.toggle("obmp-flip", flip); c.classList.toggle("obmp-below", below); }
   },
 };
 
@@ -754,6 +784,10 @@ export function bindingExtensions(b: RemoteBinding): Extension {
       ]),
     ),
     EditorView.domEventHandlers({
+      focus() {
+        b.sendPresence();
+        return false;
+      },
       compositionend() {
         b.endComposition();
         return false;

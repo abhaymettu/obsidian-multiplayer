@@ -5,14 +5,14 @@ export { WireError } from "../util/bytes.js";
 export const FT = {
   AUTH_CHALLENGE: 0x01, AUTH_RESPONSE: 0x02, AUTH_OK: 0x03, PING: 0x04, PONG: 0x05, ERROR: 0x06, SYNC_REQ: 0x07,
   OP_BATCH: 0x08, SYNC_CHECKPOINT: 0x09, SYNC_DONE: 0x0a, CAP_CERTS: 0x0b, OP_DELTA: 0x10, OP_COMMENT: 0x11,
-  OP_ACK: 0x12, OP_FANOUT: 0x13, CAP_QUERY: 0x14, EPHEMERAL: 0x20, CHECKPOINT_COMMIT: 0x30, CHECKPOINT_ATTEST: 0x31,
+  OP_ACK: 0x12, OP_FANOUT: 0x13, CAP_QUERY: 0x14, EPHEMERAL: 0x20, PEER_GONE: 0x21, CHECKPOINT_COMMIT: 0x30, CHECKPOINT_ATTEST: 0x31,
   CHECKPOINT_DISPUTE: 0x32, CHECKPOINT_STATUS: 0x33, STAMP_PUT: 0x40, STAMP_FANOUT: 0x41, EPOCH_ROTATE: 0x50,
 } as const;
 const KNOWN = new Set<number>(Object.values(FT));
 
 /** Exact body sizes (SPEC 5.1 B16). */
 export const FIXED_BODY: Record<number, number> = {
-  0x01: 132, 0x03: 6, 0x04: 8, 0x05: 8, 0x07: 40, 0x09: 278, 0x0a: 40, 0x12: 56, 0x20: 184, 0x30: 277, 0x31: 128, 0x32: 128, 0x33: 17,
+  0x01: 132, 0x03: 6, 0x04: 8, 0x05: 8, 0x07: 40, 0x09: 278, 0x0a: 40, 0x12: 56, 0x20: 184, 0x21: 16, 0x30: 277, 0x31: 128, 0x32: 128, 0x33: 17,
 };
 /** Maximum body sizes (SPEC 5.1 B16). */
 export const MAX_BODY: Record<number, number> = {
@@ -186,19 +186,28 @@ export function decodeEphemeral(b: Uint8Array): EphemeralBody { const r = new Re
 export interface PresencePlain {
   colorIdx: number; shape: number; flags: number; initials: string; name: string; docId: Uint8Array;
   anchorPeer: bigint; anchorCounter: number; anchorSide: number; headPeer: bigint; headCounter: number; ttlMs: number; lastSeq: bigint; chain16: Uint8Array;
+  /** P1-5 (0.2.4): per-session tag, 14 bits, so holders of one cap (a View link) are told apart. On the wire: flags
+   *  bit 3 set, tag bits 0..3 in flags bits 4..7, bits 4..8 in color_idx bits 3..7, bits 9..13 in shape bits 3..7, all
+   *  bits a 0.2.3 receiver masks off; the layout and length are unchanged. */
+  tag?: number;
 }
 export function encodePresencePlain(p: PresencePlain): Uint8Array {
   const name = new TextEncoder().encode(p.name);
   if (name.length > 40) throw new WireError("BAD_FRAME", "name too long");
   const ini = new TextEncoder().encode(p.initials.padEnd(3, " ").slice(0, 3));
-  return cat(u8(p.colorIdx), u8(p.shape), u8(p.flags), ini, u8(name.length), name, p.docId, u64(p.anchorPeer), u32(p.anchorCounter), u8(p.anchorSide), u64(p.headPeer), u32(p.headCounter), u16(p.ttlMs), u64(p.lastSeq), p.chain16);
+  const t = p.tag;
+  const color = t === undefined ? p.colorIdx : (p.colorIdx & 7) | (((t >> 4) & 0x1f) << 3);
+  const shape = t === undefined ? p.shape : (p.shape & 7) | (((t >> 9) & 0x1f) << 3);
+  const flags = t === undefined ? p.flags : (p.flags & 7) | 8 | ((t & 0xf) << 4);
+  return cat(u8(color), u8(shape), u8(flags), ini, u8(name.length), name, p.docId, u64(p.anchorPeer), u32(p.anchorCounter), u8(p.anchorSide), u64(p.headPeer), u32(p.headCounter), u16(p.ttlMs), u64(p.lastSeq), p.chain16);
 }
 export function decodePresencePlain(b: Uint8Array): PresencePlain {
   const r = new Reader(b);
   const colorIdx = r.u8(), shape = r.u8(), flags = r.u8(); const initials = new TextDecoder().decode(r.bytes(3));
   const nl = r.u8(); if (nl > 40) throw new WireError("BAD_FRAME", "name_len");
   const name = new TextDecoder().decode(r.bytes(nl));
-  const o = { colorIdx: colorIdx & 7, shape: shape & 7, flags: flags & 3, initials, name, docId: r.bytes(16), anchorPeer: r.u64(), anchorCounter: r.u32(), anchorSide: r.u8(), headPeer: r.u64(), headCounter: r.u32(), ttlMs: r.u16(), lastSeq: r.u64(), chain16: r.bytes(16) };
+  const tag = flags & 8 ? (flags >> 4) | ((colorIdx >> 3) << 4) | ((shape >> 3) << 9) : undefined;
+  const o = { colorIdx: colorIdx & 7, shape: shape & 7, flags: flags & 7, ...(tag === undefined ? {} : { tag }), initials, name, docId: r.bytes(16), anchorPeer: r.u64(), anchorCounter: r.u32(), anchorSide: r.u8(), headPeer: r.u64(), headCounter: r.u32(), ttlMs: r.u16(), lastSeq: r.u64(), chain16: r.bytes(16) };
   r.end(); return o;
 }
 

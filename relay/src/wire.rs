@@ -28,6 +28,7 @@ pub mod ft {
     pub const OP_FANOUT: u8 = 0x13;
     pub const CAP_QUERY: u8 = 0x14;
     pub const EPHEMERAL: u8 = 0x20;
+    pub const PEER_GONE: u8 = 0x21;
     pub const CHECKPOINT_COMMIT: u8 = 0x30;
     pub const CHECKPOINT_ATTEST: u8 = 0x31;
     pub const CHECKPOINT_DISPUTE: u8 = 0x32;
@@ -79,7 +80,7 @@ pub const OP_BATCH_MAX_BODY: usize = 8 * MIB;
 pub const OP_BATCH_MAX_COUNT: usize = 512;
 
 pub fn known_type(t: u8) -> bool {
-    matches!(t, 0x01..=0x08 | 0x09 | 0x0A | 0x0B | 0x10..=0x14 | 0x20 | 0x30..=0x33 | 0x40 | 0x41 | 0x50)
+    matches!(t, 0x01..=0x08 | 0x09 | 0x0A | 0x0B | 0x10..=0x14 | 0x20 | 0x21 | 0x30..=0x33 | 0x40 | 0x41 | 0x50)
 }
 
 /// Fixed body sizes (B16). A fixed-size frame whose body_len differs is ERROR 5.
@@ -93,6 +94,7 @@ pub fn fixed_len(t: u8) -> Option<usize> {
         ft::SYNC_DONE => 40,
         ft::OP_ACK => 56,
         ft::EPHEMERAL => 184,
+        ft::PEER_GONE => 16,
         ft::CHECKPOINT_COMMIT => 277,
         ft::CHECKPOINT_ATTEST | ft::CHECKPOINT_DISPUTE => 128,
         ft::CHECKPOINT_STATUS => 17,

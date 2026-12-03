@@ -343,6 +343,19 @@
    "body_len": 184,
    "key": "K_ephem"
   },
+  "0x21": {
+   "name": "PEER_GONE",
+   "dir": "S2C",
+   "body": [
+    [
+     "cap_id",
+     16
+    ]
+   ],
+   "body_len": 16,
+   "request_id": "0",
+   "note": "0.2.4: the last authenticated socket of cap_id left the room; sent only to authenticated sockets; the receiver drops every presence entry of the cap"
+  },
   "0x30": {
    "name": "CHECKPOINT_COMMIT",
    "dir": "C2S",
@@ -491,6 +504,14 @@
     16
    ],
    [
+    "last_seq",
+    8
+   ],
+   [
+    "chain16",
+    16
+   ],
+   [
     "n_parents",
     1,
     "0..8"
@@ -543,7 +564,7 @@
    [
     "aad_version",
     1,
-    1
+    2
    ],
    [
     "frame_type",
@@ -563,6 +584,14 @@
    ],
    [
     "cap_id",
+    16
+   ],
+   [
+    "last_seq",
+    8
+   ],
+   [
+    "chain16",
     16
    ],
    [
@@ -1304,7 +1333,9 @@
   "auth_timeout_ms": 10000,
   "op_body_max": 1049600,
   "ephemeral_body": 184,
-  "auth_idle_close_ms": 60000,
+  "auth_idle_close_ms": 90000,
+  "box_claim_window_ms": 600000,
+  "box_claim_nonce_len": 16,
   "op_rate_per_s": 60,
   "op_burst": 120,
   "ephemeral_rate_per_s": 30,

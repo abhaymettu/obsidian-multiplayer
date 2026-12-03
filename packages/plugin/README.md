@@ -10,7 +10,7 @@ Live co-editing for Obsidian notes and folders, end-to-end encrypted. This packa
 2. Search for **Multiplayer** and select **Install**.
 3. Select **Enable**.
 
-Or open the listing at [community.obsidian.md/plugins/multiplayer](https://community.obsidian.md/plugins/multiplayer). Version 0.2.3 runs on Obsidian 1.11.4 or newer, on desktop.
+Or open the listing at [community.obsidian.md/plugins/multiplayer](https://community.obsidian.md/plugins/multiplayer). Version 0.2.4 runs on Obsidian 1.11.4 or newer, on desktop and mobile.
 
 ## Use
 
@@ -35,7 +35,7 @@ Every collaborator has a colour from the Okabe-Ito palette, a shape (circle, squ
 ## Build
 
 ```sh
-pnpm --filter obsidian-multiplayer build
+pnpm --filter @obsidian-mp/plugin build
 ```
 
 The build writes `main.js` and `styles.css` to this folder. Copy them with `manifest.json` into `<vault>/.obsidian/plugins/multiplayer/` and reload Obsidian.

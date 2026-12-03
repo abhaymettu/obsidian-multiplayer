@@ -9,11 +9,11 @@ Bug reports, fixes and tests are welcome. Security bugs go through [SECURITY.md]
 | `packages/core` | Sync engine, OBRE-1 crypto and wire format. Never imports `obsidian`. |
 | `packages/plugin` | The Obsidian plugin. |
 | `packages/web-guest` | The browser editor for guests without Obsidian. |
-| `packages/agent-peer` | Agent runtime: sync backends, leases, the mount daemon. |
-| `packages/obmp-agent` | The `obmp-agent` CLI and MCP server. |
 | `relay/` | `obre1-relay`, the blind relay (Rust). |
 | `contracts/` | Frozen wire contract and test vectors. A change here is a protocol version bump. |
-| `tests/kill-suite` | Cross-component tests: core, agent, end-to-end browsers. |
+| `tests/kill-suite` | Cross-component tests: core and end-to-end browsers. |
+
+The agent CLI and MCP server are in [obmp-agent](https://github.com/abhaymettu/obmp-agent), which carries this repo as its `upstream/` submodule.
 
 ## Build and test
 
@@ -25,9 +25,9 @@ pnpm -r test
 cargo test --manifest-path relay/Cargo.toml
 ```
 
-Plugin release files: `pnpm --filter obsidian-multiplayer release` writes `main.js`, `manifest.json`, `styles.css` and a zip to `dist/plugin-release/` and fails on any manifest or bundle check.
+Plugin release files: `pnpm --filter @obsidian-mp/plugin release` writes `main.js`, `manifest.json`, `styles.css` and a zip to `dist/plugin-release/` and fails on any manifest or bundle check.
 
-Docs: `node packages/agent-peer/scripts/build.mjs && node docs/smoke-test.mjs` runs every `$ obmp-agent` transcript in the guides against the built CLI and checks that each command and flag named in the docs exists. CI runs it on every pull request.
+Agent and docs: `sh scripts/agent-suite.sh` clones obmp-agent at its pinned commit, sets its `upstream/` to this tree, runs its whole suite, then runs every `$ obmp-agent` transcript in the guides against it and checks that each command and flag named in the docs exists. It needs the relay binary (`cargo build --release --manifest-path relay/Cargo.toml`). CI runs it on every pull request.
 
 ## Pull requests
 

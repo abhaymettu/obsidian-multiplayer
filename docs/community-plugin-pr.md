@@ -10,7 +10,7 @@ The id is also the folder name under `.obsidian/plugins/`. The installers read i
 
 ## Release
 
-1. `pnpm install && pnpm --filter obsidian-multiplayer release`. Every line prints `ok`; the files land in `dist/plugin-release/`.
+1. `pnpm install && pnpm --filter @obsidian-mp/plugin release`. Every line prints `ok`; the files land in `dist/plugin-release/`.
 2. Create a GitHub release whose tag is the bare manifest version, `0.1.0` (no `v`).
 3. Attach `main.js`, `manifest.json` and `styles.css` as separate assets, and nothing else: Obsidian downloads only these three. `.github/workflows/release.yml` does this on a tag push and attests `main.js` and `styles.css`.
 4. Check that `versions.json` at the repo root maps `0.1.0` to `1.11.4`.

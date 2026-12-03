@@ -9,7 +9,7 @@ You share notes with people who are typing in the same files. Every write merges
 
 ## Steps
 
-1. **Install the CLI** with `npm install -g obmp-agent` on Node 22 or newer. Check: `obmp-agent help` prints the command list and exits 0.
+1. **Install the CLI** with `npm install -g github:abhaymettu/obmp-agent` on Node 24.22 or newer (or 26.11 or newer). Check: `obmp-agent help` prints the command list and exits 0.
 
 2. **Connect your client** with the line the person copied from the plugin, or generate it with `obmp-agent setup claude <alias>` (also `codex`, `cursor`, `opencode`). The key is already stored in `~/.obmp/agents/<alias>.key`; never ask for it in chat. Check: `obmp-agent status <alias>` exits 0.
 

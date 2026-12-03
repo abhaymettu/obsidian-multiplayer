@@ -9,6 +9,8 @@ export interface InviteInfo {
   epoch: number;
   roomIdB64u?: string;
   capIdB64u?: string;
+  /** an edit link whose relay box is still sealed (B5: zero link seed): the first claim burns it */
+  singleUse?: boolean;
 }
 
 const CERT = 223;
@@ -51,5 +53,6 @@ export function parseInvite(invite: string): InviteInfo {
     roomIdB64u: b64uEncode(leaf.subarray(1, 33)),
     capIdB64u: b64uEncode(leaf.subarray(33, 49)),
   };
+  if (kind === "link" && role === 3) info.singleUse = bytes.subarray(1 + 4 + 32, 1 + 4 + 64).every((b) => b === 0);
   return info;
 }

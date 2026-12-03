@@ -4,24 +4,16 @@
 import { type App, type LinkCache, Notice, TFile } from "obsidian";
 import type { BacklinkHook } from "./ports";
 
-interface Pending {
-  src: string;
-  links: Array<{ start: number; end: number; original: string; embed: boolean; subpath: string; alias?: string }>;
-}
+interface Pending { src: string; links: Array<{ start: number; end: number; original: string; embed: boolean; subpath: string; alias?: string }> }
 
 export class BacklinkRewriter implements BacklinkHook {
   private answer: boolean | null = null;
   private asking = false;
   private queue: Array<{ ctx: Pending[]; to: string }> = [];
 
-  constructor(
-    readonly app: App,
-    readonly roots: () => string[],
-  ) {}
-
-  private inShare(path: string): boolean {
-    return this.roots().some((r) => path === r || path.startsWith(r + "/"));
-  }
+  readonly app: App; readonly roots: () => string[];
+  constructor(app: App, roots: () => string[]) { this.app = app; this.roots = roots; }
+  private inShare(path: string): boolean { return this.roots().some((r) => path === r || path.startsWith(r + "/")); }
 
   beforeRename(from: string): Pending[] {
     const mc = this.app.metadataCache;
@@ -40,8 +32,7 @@ export class BacklinkRewriter implements BacklinkHook {
           links.push({ start: l.position.start.offset, end: l.position.end.offset, original: l.original, embed, subpath: rest.length ? "#" + rest.join("#") : "", alias });
         }
       };
-      scan(cache.links, false);
-      scan(cache.embeds, true);
+      scan(cache.links, false); scan(cache.embeds, true);
       if (links.length) out.push({ src, links });
     }
     return out;
@@ -53,8 +44,7 @@ export class BacklinkRewriter implements BacklinkHook {
     const always = (this.app.vault as unknown as { getConfig(k: string): unknown }).getConfig("alwaysUpdateLinks") === true;
     if (always || this.answer === true) return this.rewrite(pend, to);
     if (this.answer === false) return;
-    this.queue.push({ ctx: pend, to });
-    if (!this.asking) this.ask();
+    this.queue.push({ ctx: pend, to }); if (!this.asking) this.ask();
   }
 
   private ask(): void {
@@ -66,14 +56,11 @@ export class BacklinkRewriter implements BacklinkHook {
     const no = row.createEl("button", { text: "Not now" });
     const n = new Notice(frag, 0);
     const done = async (ans: boolean) => {
-      n.hide();
-      this.answer = ans;
-      this.asking = false;
+      n.hide(); this.answer = ans; this.asking = false;
       const q = this.queue.splice(0);
       if (ans) for (const item of q) await this.rewrite(item.ctx, item.to);
     };
-    yes.addEventListener("click", () => void done(true));
-    no.addEventListener("click", () => void done(false));
+    yes.addEventListener("click", () => void done(true)); no.addEventListener("click", () => void done(false));
   }
 
   async rewrite(pend: Pending[], to: string): Promise<void> {

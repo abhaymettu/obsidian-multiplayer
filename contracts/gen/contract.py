@@ -39,6 +39,7 @@ C = {
     "0x12": {"name": "OP_ACK", "dir": "S2C", "body": [["op_id", 16], ["server_seq", 8], ["chain_hash", 32]], "body_len": 56},
     "0x13": {"name": "OP_FANOUT", "dir": "S2C", "body": "SequencedEntry"},
     "0x20": {"name": "EPHEMERAL", "dir": "both", "body": [["cap_id", 16], ["nonce", 24], ["ct", 144]], "body_len": 184, "key": "K_ephem"},
+    "0x21": {"name": "PEER_GONE", "dir": "S2C", "body": [["cap_id", 16]], "body_len": 16, "request_id": "0", "note": "0.2.4: the last authenticated socket of cap_id left the room; sent only to authenticated sockets; the receiver drops every presence entry of the cap"},
     "0x30": {"name": "CHECKPOINT_COMMIT", "dir": "C2S", "body": [["header", 213], ["author_sig", 64]], "body_len": 277},
     "0x31": {"name": "CHECKPOINT_ATTEST", "dir": "C2S", "body": [["checkpoint_id", 16], ["keyed_state_digest", 32], ["cap_id", 16], ["sig", 64]], "body_len": 128, "sig_label": "obre1-attest-v1"},
     "0x32": {"name": "CHECKPOINT_DISPUTE", "dir": "C2S", "body": [["checkpoint_id", 16], ["keyed_state_digest", 32], ["cap_id", 16], ["sig", 64]], "body_len": 128, "sig_label": "obre1-dispute-v1"},
@@ -49,9 +50,9 @@ C = {
   },
   "structs": {
     "SequencedEntry": [["server_seq", 8], ["prev_chain_hash", 32], ["chain_hash", 32], ["server_ts_ms", 8], ["entry_type", 1, "0x10|0x11|0x50"], ["epoch", 4], ["entry_len", 4], ["entry", V, "entry_len"]],
-    "ClientOp": [["op_id", 16], ["cap_id", 16], ["n_parents", 1, "0..8"], ["parent_hash", "32*n_parents"], ["nonce", 24], ["ct_len", 4], ["ct_tag", V, "ct_len"], ["t_commit", 32], ["sig", 64]],
+    "ClientOp": [["op_id", 16], ["cap_id", 16], ["last_seq", 8], ["chain16", 16], ["n_parents", 1, "0..8"], ["parent_hash", "32*n_parents"], ["nonce", 24], ["ct_len", 4], ["ct_tag", V, "ct_len"], ["t_commit", 32], ["sig", 64]],
     "ClientOp.plain": [["doc_id", 16], ["kind", 1, {"1": "update", "2": "proposal"}], ["update", V]],
-    "ClientOp.AAD": [["aad_version", 1, 1], ["frame_type", 1], ["room_id", 32], ["epoch", 4], ["op_id", 16], ["cap_id", 16], ["n_parents", 1], ["parent_hash", "32*n_parents"]],
+    "ClientOp.AAD": [["aad_version", 1, 2], ["frame_type", 1], ["room_id", 32], ["epoch", 4], ["op_id", 16], ["cap_id", 16], ["last_seq", 8], ["chain16", 16], ["n_parents", 1], ["parent_hash", "32*n_parents"]],
     "CapCert.payload": {"total": 159, "fields": [["version", 1, 1], ["room_id", 32], ["cap_id", 16], ["subject_pub", 32], ["subject_kx_pub", 32], ["role", 1, "1..4"], ["min_epoch", 4], ["expires_at", 8], ["flags", 1, "bit0 is_link, bit1 is_agent, bits 2..7 reserved 0"], ["issuer_pub", 32]]},
     "CapCert": {"total": 223, "fields": [["payload", 159], ["sig", 64]], "sig_label": "obre1-cap-v1"},
     "EPHEMERAL.plain": [["color_idx", 1, "0..7"], ["shape", 1, "0..7"], ["flags", 1, "bit0 agent, bit1 following"], ["initials", 3], ["name_len", 1, "0..40"], ["name", V, "name_len"], ["doc_id", 16], ["anchor_peer", 8], ["anchor_counter", 4], ["anchor_side", 1], ["head_peer", 8], ["head_counter", 4], ["ttl_ms", 2], ["last_seq", 8], ["chain16", 16]],
@@ -164,7 +165,7 @@ C = {
   "body_caps": {"AUTH_RESPONSE": 555, "ERROR": 1028, "STAMP_PUT": 1024, "CAP_QUERY": 32002, "CAP_CERTS": 8388608, "EPOCH_ROTATE": 262144, "OP_DELTA": 1049600, "OP_COMMENT": 1049600, "OP_BATCH": "8388608 plus one oversize entry", "over_cap": "ERROR 3 and close", "fixed_mismatch": "ERROR 5"},
   "client_alerts": ["ERR_RELAY_EQUIVOCATION", "ERR_RELAY_ROLLBACK", "ERR_UNAUTHORIZED_WRITER", "ERR_SIG_INVALID", "ERR_COMMIT_MISMATCH", "ERR_DECODE_QUARANTINED", "ERR_CSPRNG_FAULT", "ERR_MASS_DELETE", "ERR_OSCILLATION", "ERR_DOUBLE_IMPORT", "ERR_NEEDS_NEWER_APP", "ERR_PROTECTED_PATH", "ERR_PEER_UNBOUND", "ERR_AGENT_MODE", "ERR_AGENT_LOOP", "ERR_MASS_WIPE_REMOTE", "ERR_PATH_TRAVERSAL"],
   "limits": {
-    "preauth_frame_max": 4096, "auth_timeout_ms": 10000, "op_body_max": 1049600, "ephemeral_body": 184, "auth_idle_close_ms": 60000,
+    "preauth_frame_max": 4096, "auth_timeout_ms": 10000, "op_body_max": 1049600, "ephemeral_body": 184, "auth_idle_close_ms": 90000, "box_claim_window_ms": 600000, "box_claim_nonce_len": 16,
     "op_rate_per_s": 60, "op_burst": 120, "ephemeral_rate_per_s": 30, "ephemeral_burst": 60,
     "preauth_sockets_per_room_per_ip": 20, "sockets_per_room": 256, "checkpoint_max": 67108864,
     "blob_max": 209715200, "room_storage_max": 2147483648, "op_batch_max": 512, "parents_max": 8,
@@ -310,7 +311,7 @@ def main():
     for i, op in enumerate(vec["op_delta"]):
         fr = b(op["frame"]); body = fr[16:]
         if int.from_bytes(fr[8:12], "big") != len(body): errs.append(f"op{i} body_len")
-        q = 32; n = body[q]; q += 1 + 32 * n + 24
+        q = 32 + 8 + 16; n = body[q]; q += 1 + 32 * n + 24
         ctl = int.from_bytes(body[q:q+4], "big"); q += 4 + ctl + 32 + 64
         if q != len(body): errs.append(f"op{i} parse {q} != {len(body)}")
     st = b(vec["stamp"]["record"]); q = 16 + 16 + 1 + 24

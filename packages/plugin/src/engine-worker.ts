@@ -10,8 +10,16 @@ type Inflate = (p: PackedPart) => Promise<Uint8Array>;
 function spawnEngineWorker(inflate: Inflate = inflatePart): WorkerHandle {
   let dead = false;
   let worker: Worker | null = null;
+  let failure: string | null = null;
   const queue: unknown[] = [];
   const listeners: Array<(m: unknown) => void> = [];
+  const errorCbs: Array<(reason: string) => void> = [];
+  // P1-10: any way the Worker dies or never starts reaches the engine client once, with a reason
+  const fail = (reason: string) => {
+    if (dead || failure !== null) return;
+    failure = reason; console.error("[obsidian-multiplayer] engine worker failed:", reason);
+    for (const cb of errorCbs.splice(0)) cb(reason);
+  };
   void (async () => {
     const [js, wasm] = await Promise.all([inflate(payload.worker), inflate(payload.wasm)]);
     if (dead) return;
@@ -21,13 +29,16 @@ function spawnEngineWorker(inflate: Inflate = inflatePart): WorkerHandle {
     if (dead) { w.terminate(); return; }
     worker = w;
     w.addEventListener("message", (e) => { for (const cb of listeners) cb(e.data); });
+    w.addEventListener("error", (e) => { e.preventDefault(); fail(`worker error: ${e.message || "unknown"}`); });
+    w.addEventListener("messageerror", () => fail("worker message could not be read"));
     w.postMessage({ t: "wasm", bytes: wasm }, [wasm.buffer]);
     for (const m of queue.splice(0)) w.postMessage(m);
-  })().catch((e) => { console.error("[obsidian-multiplayer] engine payload failed", e); });
+  })().catch((e: unknown) => fail(`engine payload failed: ${(e as Error)?.message ?? String(e)}`));
   return {
     post: (m: unknown) => { if (!dead) { if (worker) worker.postMessage(m); else queue.push(m); } },
     onMessage: (cb: (m: unknown) => void) => { listeners.push(cb); },
-    terminate: () => { dead = true; worker?.terminate(); queue.length = 0; },
+    onError: (cb: (reason: string) => void) => { if (failure !== null) cb(failure); else errorCbs.push(cb); },
+    terminate: () => { dead = true; worker?.terminate(); queue.length = 0; errorCbs.length = 0; },
   };
 }
 

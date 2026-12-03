@@ -107,11 +107,17 @@ test("@guest KILL-11: fragment key never leaves the page or persists", async ({ 
   expect(await page.evaluate(() => location.hash)).toBe("");
   const storage = await page.evaluate(async () => ({
     local: localStorage.length,
-    session: sessionStorage.length,
+    session: Object.keys(sessionStorage),
     cookie: document.cookie,
     idb: (await indexedDB.databases()).map((d) => d.name),
   }));
-  expect(storage).toEqual({ local: 0, session: 0, cookie: "", idb: [] });
+  // SPEC 5.13 (0.2.4), design C58: one tab-scoped session entry for this link's path, nothing anywhere else
+  expect(storage).toEqual({ local: 0, session: [`obmp:${new URL(link).pathname}`], cookie: "", idb: [] });
+  const other = await context.newPage();
+  await other.goto(new URL(link).origin + new URL(link).pathname);
+  expect(await other.evaluate(() => sessionStorage.length)).toBe(0);
+  await expect(other.locator(".g-message-text")).toHaveText("This link is incomplete. Open it again from the message it came in.");
+  await other.close();
   expect(await context.cookies()).toEqual([]);
 
   // Mod-click the external URL: new tab, no Referer

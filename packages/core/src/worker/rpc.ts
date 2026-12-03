@@ -2,7 +2,11 @@
 // clone data: Uint8Array, bigint, strings, plain objects. Every message carries the sender's clock reading `n`, so the
 // Worker's ClockPort.now() follows the UI thread's clock (a fake clock in tests) without a synchronous call.
 export interface Endpoint { post(msg: unknown): void; onMessage(cb: (msg: unknown) => void): void }
-export interface WorkerHandle extends Endpoint { terminate(): void }
+export interface WorkerHandle extends Endpoint {
+  terminate(): void;
+  /** the Worker died or never started (payload, `error`, `messageerror`): called once with the reason */
+  onError?(cb: (reason: string) => void): void;
+}
 
 type Wire =
   | { k: "q"; id: number; m: string; a: unknown[]; n?: number }

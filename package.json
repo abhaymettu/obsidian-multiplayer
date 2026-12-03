@@ -7,7 +7,7 @@
   },
   "scripts": {
     "build": "pnpm --filter ./packages/plugin build && cp packages/plugin/main.js packages/plugin/styles.css .",
-    "lint": "eslint packages/core/src packages/plugin/src packages/agent-peer/src packages/web-guest/src --max-warnings 0 && stylelint \"packages/plugin/src/**/*.css\" \"packages/web-guest/src/**/*.css\" --max-warnings 0",
+    "lint": "eslint packages/core/src packages/plugin/src packages/web-guest/src --max-warnings 0 && stylelint \"packages/plugin/src/**/*.css\" \"packages/web-guest/src/**/*.css\" --max-warnings 0",
     "test": "pnpm -r test",
     "typecheck": "pnpm -r typecheck",
     "bench:judge": "node --import ./tests/kill-suite/harness/ts-hooks.mjs tests/kill-suite/bench/judge.ts",

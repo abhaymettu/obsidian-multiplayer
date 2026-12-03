@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.2.4 (2026-12-03)
+
+**Fixes**
+- Renaming or moving a shared folder moves the share. Before, every device deleted each file of the share.
+- Renaming a shared note keeps one note. Before, a ghost copy stayed under the old name.
+- Two shares can no longer overlap (same folder, or one inside the other): the second is refused before any link is claimed. Before, files leaked between them.
+- Members who joined by an Edit link stay in past 24 h: the owner's device renews their access while it is online, within 6 h of the end.
+- A revoked or expired Web Guest stops typing at once and says why ("Access removed." or "This link expired."), and Rejoin shows only when it can work.
+- An expired link says it expired before any claim, instead of "already used".
+- Join, share and room failures read as one short line each, in Obsidian and in the Web Guest, never a raw error code.
+- Joined shows after the first sync, not before.
+- A dead sync Worker shows one notice instead of hanging.
+- Follow mode follows a peer into other files and ends when they leave.
+- Several devices on one key are listed apart, and carets on notes with frontmatter sit on the right word.
+- Share full shows in Obsidian and in the Web Guest.
+- Name and initials changed in settings reach the running share without a reload.
+
+**Web Guest**
+- Live Preview editor (headings, emphasis, links, task boxes, callouts and code drawn in place) and a Reading view, with a formatting toolbar (pinned above the keyboard on phones), a selection bar, Copy, Download `.md` and a light or dark switch. Undo stays with Loro: CodeMirror's history is not loaded.
+- The link stays in that tab only (session storage): reload, Back and Forward, and an iOS tab the system discarded keep working; other tabs never see it.
+- A single-use link is claimed with a nonce kept in the tab, so a lost reply or a closed tab can claim again within 10 min. A failed join no longer spends the link.
+- A note deleted while open reads "Deleted." and stops editing.
+- The bar reads Read-only for view links.
+
+**Share modal**
+- The six safety words show with their edit number.
+- Add agent mints one agent key (Editor, Propose or Read-only, 24 h).
+- Roles read Owner, Editor, Propose and Read-only everywhere.
+- Links show when they end, and links build on the Share links origin setting.
+
+**Relay**
+- `POST /v1/box/{lookup}` claims a single-use box by nonce (`GET` still works for 0.2.3).
+- A peer's last socket closing, or a revoke, sends `PEER_GONE` (0x21), so carets go at once. 0.2.3 logs each one as an unknown frame and draws nothing.
+- An unknown room gets error 9 and a close; idle sockets close after 90 s.
+
+
+**Platforms**
+- Obsidian on desktop and mobile (`isDesktopOnly: false`). The plugin, core and Web Guest load no Node or Electron module, and the Web Guest passes a phone-sized WebKit and Chromium run (390 x 844, touch): join, type, converge, carets, no sideways scroll, 16 px inputs. No run on a physical phone is on record yet.
+
+**Presence**
+- A closed or hidden Web Guest tab leaves at once: the page sends a leave frame (ttl 0, on a doc id no share holds, so 0.2.3 also draws no caret) on `visibilitychange`, `pagehide` and `beforeunload`, and other devices drop its caret and pill. Back in front, the caret returns at once. Before, a gone peer's caret stayed until some other presence frame arrived.
+- A peer whose frames stop (crash, lost network) goes when its 30 s ttl runs out, with no other traffic needed.
+- An open note re-sends its caret every 10 s, so a reader who is not typing stays visible.
+- Closing the last pane on a note, backgrounding the mobile app and unloading the plugin send the leave frame too.
+- A caret stays on its text when someone types above it. Before, a held caret kept its first offset and slid into the wrong word.
+- A viewer who never clicked into the note is listed with no caret, instead of a labelled caret on the first character (presence flag bit 2; 0.2.3 ignores it).
+- Offline, backgrounded or cut off, a device lists nobody. A revoked member's caret goes at the revoke, and so do the carets of agents that member sponsored.
+
+**Web Guest**
+- Open in Obsidian. A view link shows it in the top bar. A single-use edit link first offers Open in Obsidian or Continue in browser and claims nothing until you pick, so the app gets an unspent link. The button opens `obsidian://multiplayer?open=<link>`, the plugin's own handler; note text still cannot open `obsidian://` links.
+- The guest's stand-in `createEl` builds elements with `crelt` (already in the bundle through CodeMirror), so Obsidian's directory scanner reports no `prefer-create-el` warning.
+
+**Build**
+- `main.js` is about 2,115,000 bytes, under the 2,200,000 ceiling the new presence code had crossed: production builds pack the sync worker and the Loro WASM with zopfli. Development builds keep zlib.
+
+**Agent CLI**
+- `obmp-agent` lives in its own repository, https://github.com/abhaymettu/obmp-agent. Install with `npm install -g github:abhaymettu/obmp-agent` on Node 24.22 or newer (or 26.11 or newer: older Linux Node loses recursive `fs.watch` events after a rename). This repository's CI runs the agent's full suite against the current core on every push (`scripts/agent-suite.sh`).
+
 ## 0.2.3 (2026-12-02)
 
 **Fixes**

@@ -2,7 +2,7 @@
 // click opens an inline panel with Accept and Reject. Accept re-authors under this person's peer (core 2.7).
 import { editorInfoField, Notice } from "obsidian";
 import { type Extension, RangeSet, StateEffect, StateField } from "@codemirror/state";
-import { BlockType, Decoration, EditorView, GutterMarker, gutter, WidgetType } from "@codemirror/view";
+import { BlockType, Decoration, EditorView, GutterMarker, gutter, ViewPlugin, WidgetType } from "@codemirror/view";
 import { type PendingProposal, pendingFor } from "./proposals-pending";
 import { firstChangedLine, lineDiff } from "./proposals-diff";
 
@@ -10,6 +10,7 @@ export { firstChangedLine, lineDiff };
 import type { Controller } from "./controller";
 import { shapeSvg } from "./shared/presence";
 import { spellBidi } from "./shared/shield";
+import { ViewSet } from "./view-set";
 
 
 const setPending = StateEffect.define<PendingProposal[]>();
@@ -151,7 +152,6 @@ export function proposalsExtension(ctrl: Controller): { extension: Extension; di
     if (list.length === cur.length && list.every((p, i) => p.pidHex === cur[i].pidHex && p.text === cur[i].text)) return;
     view.dispatch({ effects: setPending.of(list) });
   };
-  const views = new Set<EditorView>();
   let timer = 0;
   const schedule = () => {
     if (timer) return;
@@ -163,8 +163,9 @@ export function proposalsExtension(ctrl: Controller): { extension: Extension; di
   const unOp = ctrl.onOp(schedule);
   const unProps = ctrl.onProposals(schedule);
   const unChange = ctrl.onChange(schedule);
-  // proposals reach the UI thread in the worker's snapshot, which fires no event: re-check once a second
-  const tick = window.setInterval(() => views.size && schedule(), 1000);
+  // proposals reach the UI thread in the worker's snapshot, which fires no event: re-check once a second while an
+  // editor is open
+  const views = new ViewSet<EditorView>(() => schedule());
 
   const markers = gutter({
     class: "obmp-proposal-gutter",
@@ -200,17 +201,15 @@ export function proposalsExtension(ctrl: Controller): { extension: Extension; di
     ]);
   });
 
-  const tracker = EditorView.updateListener.of((u) => {
-    if (!views.has(u.view)) {
-      views.add(u.view);
-      schedule();
-    }
+  const tracker = ViewPlugin.define((view) => {
+    views.add(view);
+    schedule();
+    return { destroy: () => views.remove(view) };
   });
   const dispose = () => {
     unOp();
     unProps();
     unChange();
-    window.clearInterval(tick);
     window.clearTimeout(timer);
     views.clear();
   };
