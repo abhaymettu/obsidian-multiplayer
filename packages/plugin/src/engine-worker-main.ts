@@ -12,7 +12,7 @@ scope.addEventListener("message", (e) => {
   const d = e.data as { t?: string; bytes?: Uint8Array } | null;
   if (booted || !d || d.t !== "wasm" || !(d.bytes instanceof Uint8Array)) return;
   booted = true;
-  const wasm = initSync({ module: d.bytes }) as { memory?: WebAssembly.Memory };
+  const wasm = initSync({ module: d.bytes });
   setWasmMemory(wasm.memory ?? null);
   serveEngine({ post: (m) => scope.postMessage(m), onMessage: (cb) => scope.addEventListener("message", (ev) => cb(ev.data)) });
 });

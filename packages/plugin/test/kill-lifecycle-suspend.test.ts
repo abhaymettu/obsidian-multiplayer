@@ -5,7 +5,7 @@ import { installLifecycle } from "../src/lifecycle.ts";
 function rig(platform: { isMobile: boolean }) {
   const listeners = new Map<string, Array<() => void>>();
   const doc = { visibilityState: "visible", addEventListener: (t: string, f: () => void) => listeners.set(`${t}`, [...listeners.get(t) ?? [], f]) };
-  const win = { addEventListener: (t: string, f: () => void) => listeners.set(`win:${t}`, [...listeners.get(`win:${t}`) ?? [], f]) };
+  const win = { document: doc, addEventListener: (t: string, f: () => void) => listeners.set(`win:${t}`, [...listeners.get(`win:${t}`) ?? [], f]) };
   (globalThis as { document?: unknown }).document = doc;
   (globalThis as { window?: unknown }).window = win;
   const calls: Array<unknown> = [];

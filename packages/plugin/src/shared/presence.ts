@@ -139,16 +139,9 @@ export function shapeSvg(doc: Document, idx: number, cls = "obmp-shape"): SVGSVG
 /** Badge: shape + text on the peer colour. Used on carets, chips and list rows. */
 export function badgeEl(doc: Document, p: PeerView, extraCls = ""): HTMLElement {
   const idx = peerIndex(p);
-  const el = doc.createElement("span");
-  el.className = `obmp-badge obmp-c${idx}${p.agent ? " obmp-agent" : ""}${extraCls ? " " + extraCls : ""}`;
-  el.setAttribute("role", "img");
-  el.setAttribute("aria-label", ariaLabel(p));
-  el.setAttribute("data-cap", p.capIdB64u);
+  const el = createSpan({ cls: `obmp-badge obmp-c${idx}${p.agent ? " obmp-agent" : ""}${extraCls ? " " + extraCls : ""}`, attr: { role: "img", "aria-label": ariaLabel(p), "data-cap": p.capIdB64u } });
   el.appendChild(shapeSvg(doc, idx));
-  const t = doc.createElement("span");
-  t.className = "obmp-badge-text";
-  t.textContent = badgeText(p);
-  el.appendChild(t);
+  el.appendChild(createSpan({ cls: "obmp-badge-text", text: badgeText(p) }));
   return el;
 }
 

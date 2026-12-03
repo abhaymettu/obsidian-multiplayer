@@ -1,6 +1,6 @@
 {
   "name": "@obsidian-mp/agent",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Agent peer for Obsidian Multiplayer: CLI, MCP server and mount daemon over a SyncBackend",
   "type": "module",
   "license": "MIT",

@@ -8,7 +8,7 @@ import { BidiWidget } from "./shared/bidi-cm";
 import { BIDI_RE, isExternalUrl, neutralize, neutralizeTree, pillifyBidi, restoreHeld, shieldChip, uriVerdict } from "./shared/shield";
 
 function mutant(name: "noLivePreviewMediaShield" | "allowAllUriSchemes"): boolean {
-  return !!(globalThis as { __obmpMutant?: Record<string, boolean> }).__obmpMutant?.[name];
+  return !!(window as { __obmpMutant?: Record<string, boolean> }).__obmpMutant?.[name];
 }
 const loaded = new Set<string>();
 const viewPath = (view: EditorView): string | null => view.state.field(editorInfoField, false)?.file?.path ?? null;
@@ -18,21 +18,15 @@ class MediaWidget extends WidgetType {
   constructor(url: string) { super(); this.url = url; }
   override eq(o: MediaWidget): boolean { return o.url === this.url; }
   toDOM(view: EditorView): HTMLElement {
-    const doc = view.dom.ownerDocument, wrap = doc.createElement("span");
-    wrap.className = "obmp-shield-slot";
-    if (loaded.has(this.url)) wrap.appendChild(img(doc, this.url));
-    else wrap.appendChild(shieldChip(doc, () => { loaded.add(this.url); wrap.replaceChildren(img(doc, this.url)); }));
+    const wrap = createSpan({ cls: "obmp-shield-slot" });
+    if (loaded.has(this.url)) wrap.appendChild(img(this.url));
+    else wrap.appendChild(shieldChip(view.dom.ownerDocument, () => { loaded.add(this.url); wrap.replaceChildren(img(this.url)); }));
     return wrap;
   }
   override ignoreEvent(): boolean { return true; }
 }
-function img(doc: Document, url: string): HTMLElement {
-  const e = doc.createElement("img");
-  e.setAttribute("referrerpolicy", "no-referrer");
-  (e as HTMLImageElement).alt = "";
-  e.className = "obmp-shield-loaded";
-  e.setAttribute("src", url);
-  return e;
+function img(url: string): HTMLElement {
+  return createEl("img", { cls: "obmp-shield-loaded", attr: { referrerpolicy: "no-referrer", alt: "", src: url } });
 }
 const MEDIA_RE = /!\[[^\]\n]*\]\(\s*<?((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/[^\s)>]+)>?(?:\s+"[^"\n]*")?\s*\)|!\[\[((?:https?:)?\/\/[^\]|\n]+)(?:\|[^\]\n]*)?\]\]/gi;
 
@@ -67,16 +61,16 @@ function editorShield(ctrl: Controller): Extension {
       EditorView.decorations.of((v) => v.plugin(pl)?.media ?? Decoration.none),
     ],
   });
-  const sharedClass = EditorView.editorAttributes.compute(["doc", editorInfoField], (state) => {
+  const sharedClass = EditorView.editorAttributes.compute(["doc", editorInfoField], (state): Record<string, string> => {
     const p = state.field(editorInfoField, false)?.file?.path;
-    return p && ctrl.recordFor(p) ? { class: "obmp-shared" } : ({} as Record<string, string>);
+    return p && ctrl.recordFor(p) ? { class: "obmp-shared" } : {};
   });
   return [Prec.highest(plugin), sharedClass];
 }
 
 function chipFor(held: Element, released: WeakSet<Element>): void {
   if (held.previousElementSibling?.classList.contains("obmp-shield-chip")) return;
-  const chip = shieldChip(document, () => { released.add(held); restoreHeld(held); chip.remove(); });
+  const chip = shieldChip(held.ownerDocument, () => { released.add(held); restoreHeld(held); chip.remove(); });
   held.parentElement?.insertBefore(chip, held);
 }
 
@@ -164,7 +158,7 @@ export function installShield(plugin: Plugin, app: App, ctrl: Controller): void 
     for (const leaf of app.workspace.getLeavesOfType("canvas")) {
       const f = (leaf.view as unknown as { file?: TFile | null }).file;
       const el = leaf.view.containerEl;
-      holdLinks(leaf.view as never);
+      holdLinks(leaf.view);
       if (!f || !ctrl.recordFor(f.path) || observed.has(el)) continue;
       observed.add(el);
       el.classList.add("obmp-shared");
@@ -174,6 +168,8 @@ export function installShield(plugin: Plugin, app: App, ctrl: Controller): void 
   };
   plugin.registerEvent(app.workspace.on("layout-change", markCanvas));
   markCanvas();
+  // the main window now, each popout window as it opens
+  const eachWindow = (f: (doc: Document) => void) => { f(window.document); plugin.registerEvent(app.workspace.on("window-open", (w) => f(w.doc))); };
 
   // Obsidian's HTML blocks (Live Preview cm-html-embed, reading view) go through window.DOMPurify on an inert document,
   // then get attached and measured in the same task: hold media there, before any fetch. DOMPurify's own hook API,
@@ -202,7 +198,7 @@ export function installShield(plugin: Plugin, app: App, ctrl: Controller): void 
         for (const h of held) restoreHeld(h);
       }
     });
-    giveBack.observe(document.body, { childList: true, subtree: true });
+    eachWindow((doc) => giveBack.observe(doc.body, { childList: true, subtree: true }));
     plugin.register(() => giveBack.disconnect());
   }
 
@@ -216,14 +212,14 @@ export function installShield(plugin: Plugin, app: App, ctrl: Controller): void 
     e.stopPropagation();
     e.stopImmediatePropagation?.();
   };
-  for (const t of ["click", "auxclick", "mousedown"] as const) plugin.registerDomEvent(document, t, onClick, { capture: true });
+  eachWindow((doc) => { for (const t of ["click", "auxclick", "mousedown"] as const) plugin.registerDomEvent(doc, t, onClick, { capture: true }); });
 }
 
 // Live Preview draws link text as CM6 spans (no <a>), and Obsidian opens it with window.open: read the link target
 // from the document text under the click, so the capture listener gates it before Obsidian's own handler runs.
 const LINK_RE = /\[[^\]\n]*\]\(\s*<?([^\s)>]+)>?(?:\s+"[^"\n]*")?\s*\)|<([a-zA-Z][a-zA-Z0-9+.-]*:[^\s>]+)>|\b([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s)\]>]+)/g;
 export function linkAt(line: string, col: number): string | null {
-  for (const m of line.matchAll(LINK_RE)) if (col >= m.index! && col <= m.index! + m[0].length) return m[1] ?? m[2] ?? m[3] ?? null;
+  for (const m of line.matchAll(LINK_RE)) if (col >= m.index && col <= m.index + m[0].length) return m[1] ?? m[2] ?? m[3] ?? null;
   return null;
 }
 function livePreviewHref(t: Element): string | null {

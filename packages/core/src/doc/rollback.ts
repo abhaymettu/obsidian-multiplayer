@@ -13,7 +13,7 @@ import { A, cat } from "../util/bytes.js";
 import { ingestFm, parseFm, projectFm, splitFm, type FmParsed } from "./fm.js";
 import { ingestText, projectText } from "../disk/project.js";
 import { forkHead, scratchDoc, scratchScope } from "./scratch.js";
-import { vvAt, vvOf } from "./vv.js";
+import { vvOf } from "./vv.js";
 
 type Fr = Array<{ peer: `${number}`; counter: number }>;
 export interface RollbackSpan { peer: string; from: number; to: number }
@@ -53,7 +53,7 @@ function rollbackFm(fork: LoroDoc, f0: FmParsed | null, f1: FmParsed | null): vo
  *  `p1` at exactly one place; returns the text and the hunks missed */
 function reverseLines(p1: string, p0: string, pc: string): { text: string; missed: number } {
   if (pc === p1) return { text: p0, missed: 0 };
-  const L = (t: string) => t.split(/(?<=\n)/);
+  const L = (t: string) => t.match(/[^\n]*\n|[^\n]+/g) ?? [""];
   const a = L(p1), b = L(p0), c = L(pc);
   let pre = 0; while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++;
   let suf = 0; while (suf < a.length - pre && suf < b.length - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
@@ -80,7 +80,7 @@ function offsetOfId(doc: LoroDoc, peer: bigint, counter: number): number | undef
 }
 /** id key of every char of "body", in order */
 function charIds(doc: LoroDoc): string[] {
-  const t = doc.getText("body"), n = t.length, out: string[] = new Array(n);
+  const t = doc.getText("body"), n = t.length, out: string[] = new Array<string>(n);
   for (let i = 0; i < n; i++) { const c = t.getCursor(i, 0); const p = c?.pos(); out[i] = p ? `${p.counter}@${p.peer}` : ""; c?.free(); }
   return out;
 }
@@ -94,7 +94,7 @@ function changesOf(doc: LoroDoc, S: RollbackSpan[]): Array<{ deps: Fr; last: Fr 
     while (c < s.to) {
       const ch = doc.getChangeAt({ peer: s.peer as `${number}`, counter: c }); if (!ch) break;
       const end = ch.counter + ch.length;
-      out.push({ deps: ch.deps as Fr, last: [{ peer: s.peer as `${number}`, counter: end - 1 }] });
+      out.push({ deps: ch.deps, last: [{ peer: s.peer as `${number}`, counter: end - 1 }] });
       c = end;
     }
   }
@@ -118,15 +118,15 @@ function rollbackIn(doc: LoroDoc, S: RollbackSpan[], executor: () => { peer: big
     // keep oldest-first order for their reinsertion below
     const perChange: Array<Array<{ peer: bigint; counter: number; text: string }>> = changes.map(() => []);
     for (let ci = changes.length - 1; ci >= 0; ci--) {
-      const ch = changes[ci]!, runs = perChange[ci]!;
+      const ch = changes[ci], runs = perChange[ci];
       const before = scratchDoc(doc.forkAt(ch.deps)), after = scratchDoc(doc.forkAt(ch.last));
       try {
         if (body) {
           const ids0 = charIds(before), ids1 = new Set(charIds(after)), t0 = before.getText("body").toString();
           let run: { peer: bigint; counter: number; text: string } | null = null;
           for (let i = 0; i < ids0.length; i++) {
-            const k = ids0[i]!, gone = k !== "" && !ids1.has(k) && !inS(S, k);
-            if (gone) { if (!run) { const [c, p] = k.split("@"); run = { peer: BigInt(p!), counter: Number(c), text: "" }; } run.text += t0[i]; }
+            const k = ids0[i], gone = k !== "" && !ids1.has(k) && !inS(S, k);
+            if (gone) { if (!run) { const [c, p] = k.split("@"); run = { peer: BigInt(p), counter: Number(c), text: "" }; } run.text += t0[i]; }
             else if (run) { runs.push(run); run = null; }
           }
           if (run) runs.push(run);
@@ -153,8 +153,8 @@ function rollbackIn(doc: LoroDoc, S: RollbackSpan[], executor: () => { peer: big
     }
     const ids = body ? charIds(fork) : [];
     for (let i = ids.length - 1; i >= 0;) {
-      if (!ids[i] || !inS(S, ids[i]!)) { i--; continue; }
-      let j = i; while (j > 0 && ids[j - 1] && inS(S, ids[j - 1]!)) j--;
+      if (!ids[i] || !inS(S, ids[i])) { i--; continue; }
+      let j = i; while (j > 0 && ids[j - 1] && inS(S, ids[j - 1])) j--;
       t.delete(j, i - j + 1); res.removed++; i = j - 1;
     }
     fork.commit({ message: ex.message });

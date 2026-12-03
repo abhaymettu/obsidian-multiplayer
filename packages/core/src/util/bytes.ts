@@ -66,14 +66,22 @@ export function unb64u(s: string): Uint8Array {
   const r = vals.length - i;
   if (r === 2) {
     if (vals[i + 1] & 15) throw new Error("b64u: trailing bits");
-    out[o++] = (vals[i] << 2) | (vals[i + 1] >> 4);
+    out[o] = (vals[i] << 2) | (vals[i + 1] >> 4);
   } else if (r === 3) {
     if (vals[i + 2] & 3) throw new Error("b64u: trailing bits");
     const n = (vals[i] << 18) | (vals[i + 1] << 12) | (vals[i + 2] << 6);
-    out[o++] = n >> 16; out[o++] = (n >> 8) & 255;
+    out[o++] = n >> 16; out[o] = (n >> 8) & 255;
   }
   return out;
 }
+
+/** true when s holds a C0 control character (U+0000 to U+001F) or DEL (U+007F) */
+export function hasC0OrDel(s: string): boolean {
+  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c <= 0x1f || c === 0x7f) return true; }
+  return false;
+}
+/** a path segment that cannot be one file name: holds `/`, `\\`, a C0 control or DEL */
+export const segUnsafe = (s: string): boolean => s.includes("/") || s.includes("\\") || hasC0OrDel(s);
 
 export function eq(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;

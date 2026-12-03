@@ -1,6 +1,6 @@
 {
   "name": "@obsidian-mp/web-guest",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "type": "module",
   "scripts": {
@@ -18,7 +18,8 @@
     "@lezer/common": "1.5.7",
     "@lezer/highlight": "1.2.5",
     "@noble/hashes": "2.4.0",
-    "@obsidian-mp/core": "workspace:*"
+    "@obsidian-mp/core": "workspace:*",
+    "loro-crdt": "1.19.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

@@ -1,5 +1,5 @@
 // Browser transport and in-memory ports shared by plugin and Web Guest. No obsidian imports.
-import type { ClockPort, HttpReq, HttpRes, KeyPort, RandomPort, Socket, StorePort, TransportPort } from "@obsidian-mp/core";
+import type { ClockPort, KeyPort, RandomPort, Socket, StorePort } from "@obsidian-mp/core";
 
 export function wsSocket(ws: WebSocket): Socket {
   ws.binaryType = "arraybuffer";
@@ -33,30 +33,10 @@ export function openSocket(url: string): Promise<Socket> {
   });
 }
 
-/** fetch-based HTTP (guest; CSP connect-src limits it to the relay origin). */
-export function fetchTransport(): TransportPort {
-  return {
-    open: openSocket,
-    async http(req: HttpReq): Promise<HttpRes> {
-      const r = await fetch(req.url, {
-        method: req.method,
-        headers: req.headers,
-        body: req.body ? req.body.slice() : undefined,
-        credentials: "omit",
-        referrerPolicy: "no-referrer",
-        cache: "no-store",
-      });
-      const headers: Record<string, string> = {};
-      r.headers.forEach((v, k) => (headers[k] = v));
-      return { status: r.status, headers, body: new Uint8Array(await r.arrayBuffer()) };
-    },
-  };
-}
-
 export const browserClock: ClockPort = {
   now: () => Date.now(),
-  setTimeout: (f, ms) => setTimeout(f, ms),
-  clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+  setTimeout: (f, ms) => window.setTimeout(f, ms),
+  clearTimeout: (h) => window.clearTimeout(h as number),
 };
 
 export const cryptoRandom: RandomPort = { fill: (b) => void crypto.getRandomValues(b) };

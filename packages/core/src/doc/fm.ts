@@ -4,6 +4,7 @@
 // comment lines), OPAQUE (whole block as one LWW register: flow style at top level, JSON, anchors, aliases).
 // Invalid YAML never enters the CRDT: ingestFm returns "invalid" and the caller keeps the bytes as a draft.
 import { LoroMap, LoroMovableList, type LoroDoc } from "loro-crdt";
+import { isLoroMap, keysOf } from "./loro-keys.js";
 import { docMutant } from "./structured.js";
 import { parseDocument, isMap, isSeq, isScalar, isAlias, visit, type Node } from "yaml";
 
@@ -33,7 +34,7 @@ export function splitFm(text: string): { fm: { open: string; block: string; clos
 const strictParse = (src: string) => parseDocument(src, { version: "1.2", strict: true, uniqueKeys: true, prettyErrors: false });
 function hasForbidden(doc: ReturnType<typeof strictParse>): boolean {
   let bad = false;
-  visit(doc, { Node(_k, n) { const x = n as Node & { anchor?: string; tag?: string }; if (isAlias(n) || x.anchor || (x.tag && !x.tag.startsWith("tag:yaml.org,2002:"))) bad = true; } });
+  visit(doc, { Node(_k, n) { const x = n; if (isAlias(n) || x.anchor || (x.tag && !x.tag.startsWith("tag:yaml.org,2002:"))) bad = true; } });
   return bad;
 }
 const lineEnd = (s: string) => (s.endsWith("\r\n") ? "\r\n" : "\n");
@@ -65,7 +66,7 @@ function parseFmInner(open: string, block: string, close: string): FmParsed | "i
   let pending = "";
   let cur: { key: string; raw: string } | null = null;
   for (const ln of lines) {
-    const top = /^([^\s#\-][^:]*?|"[^"]*"|'[^']*'):(\s|$)/.exec(ln);
+    const top = /^([^\s#-][^:]*?|"[^"]*"|'[^']*'):(\s|$)/.exec(ln);
     if (top && !/^\s/.test(ln)) {
       if (cur) entries.push({ key: cur.key, raw: cur.raw });
       let key = top[1].trim(); if (/^["']/.test(key)) key = key.slice(1, -1);
@@ -110,10 +111,10 @@ export function projectFm(doc: LoroDoc): string {
   const opaque = fm.get(OPAQUE) as string | undefined;
   if (opaque !== undefined) return open + opaque + close;
   const ents: Array<{ key: string; ord: number; text: string }> = [];
-  for (const key of fm.keys()) {
+  for (const key of keysOf(fm)) {
     if (RESERVED.has(key)) continue;
-    const m = fm.get(key);
-    if (!(m instanceof LoroMap)) continue;
+    const m: unknown = fm.get(key);
+    if (!isLoroMap(m)) continue;
     const raw = String(m.get("raw") ?? ""); const ord = Number(m.get("ord") ?? 0);
     const list = m.get("list");
     let text = raw;
@@ -144,29 +145,29 @@ function lcsOps(a: string[], b: string[]): Array<{ op: "del"; i: number } | { op
   const keptA = new Set<number>(), keptB = new Set<number>();
   if (n > 0 && m > 0 && ((n + 1) * w <= LCS_CELLS || docMutant.dense2dLcs)) {
     const t = new Int32Array((n + 1) * w);
-    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) t[i * w + j] = a[p + i] === b[p + j] ? t[(i + 1) * w + j + 1]! + 1 : Math.max(t[(i + 1) * w + j]!, t[i * w + j + 1]!);
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) t[i * w + j] = a[p + i] === b[p + j] ? t[(i + 1) * w + j + 1] + 1 : Math.max(t[(i + 1) * w + j], t[i * w + j + 1]);
     let i = 0, j = 0;
-    while (i < n && j < m) { if (a[p + i] === b[p + j]) { keptA.add(p + i); keptB.add(p + j); i++; j++; } else if (t[(i + 1) * w + j]! >= t[i * w + j + 1]!) i++; else j++; }
+    while (i < n && j < m) { if (a[p + i] === b[p + j]) { keptA.add(p + i); keptB.add(p + j); i++; j++; } else if (t[(i + 1) * w + j] >= t[i * w + j + 1]) i++; else j++; }
   }
   const ops: Array<{ op: "del"; i: number } | { op: "ins"; i: number; v: string }> = [];
   for (let x = p + n - 1; x >= p; x--) if (!keptA.has(x)) ops.push({ op: "del", i: x });
   // inserts against the post-delete array, left to right
-  for (let y = p; y < p + m; y++) if (!keptB.has(y)) ops.push({ op: "ins", i: y, v: b[y]! });
+  for (let y = p; y < p + m; y++) if (!keptB.has(y)) ops.push({ op: "ins", i: y, v: b[y] });
   return ops;
 }
 
 /** Entry-level diff of parsed frontmatter into the fm map of `doc` (02 3.2). */
 export function ingestFm(doc: LoroDoc, p: FmParsed | null) {
   const fm = doc.getMap("fm");
-  if (!p) { for (const k of fm.keys()) fm.delete(k); return; }
+  if (!p) { for (const k of keysOf(fm)) fm.delete(k); return; }
   if (fm.get(OPEN) !== p.open) fm.set(OPEN, p.open);
   if (fm.get(CLOSE) !== p.close) fm.set(CLOSE, p.close);
-  if (p.opaque !== undefined) { for (const k of fm.keys()) if (k !== OPEN && k !== CLOSE && k !== OPAQUE) fm.delete(k); if (fm.get(OPAQUE) !== p.opaque) fm.set(OPAQUE, p.opaque); return; }
+  if (p.opaque !== undefined) { for (const k of keysOf(fm)) if (k !== OPEN && k !== CLOSE && k !== OPAQUE) fm.delete(k); if (fm.get(OPAQUE) !== p.opaque) fm.set(OPAQUE, p.opaque); return; }
   if (fm.get(OPAQUE) !== undefined) fm.delete(OPAQUE);
   if ((fm.get(TRAIL) ?? "") !== p.trail) { if (p.trail) fm.set(TRAIL, p.trail); else fm.delete(TRAIL); }
   const want = new Set(p.entries.map((e) => e.key));
-  for (const k of fm.keys()) if (!RESERVED.has(k) && !want.has(k)) fm.delete(k);
-  const ords = p.entries.map((e) => { const m = fm.get(e.key); return m instanceof LoroMap ? Number(m.get("ord")) : NaN; });
+  for (const k of keysOf(fm)) if (!RESERVED.has(k) && !want.has(k)) fm.delete(k);
+  const ords = p.entries.map((e) => { const m = fm.get(e.key); return isLoroMap(m) ? Number(m.get("ord")) : NaN; });
   const known = ords.filter((x) => !Number.isNaN(x));
   const ordered = known.every((x, i) => i === 0 || x > known[i - 1]);
   for (let idx = 0; idx < p.entries.length; idx++) {
@@ -181,7 +182,7 @@ export function ingestFm(doc: LoroDoc, p: FmParsed | null) {
       for (let j = idx + 1; j < ords.length; j++) if (!Number.isNaN(ords[j])) { hi = ords[j]; break; }
       ord = Number.isNaN(hi) ? lo + 1 : (lo + hi) / 2; ords[idx] = ord;
     }
-    if (!(m instanceof LoroMap)) m = fm.setContainer(e.key, new LoroMap());
+    if (!isLoroMap(m)) m = fm.setContainer(e.key, new LoroMap());
     const em = m as LoroMap;
     if (em.get("ord") !== ord) em.set("ord", ord);
     if (em.get("raw") !== e.raw) em.set("raw", e.raw);

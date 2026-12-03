@@ -3,6 +3,7 @@
 // (base cache, history copies, claim locks, the local write log) lives under $OBMP_HOME/native/<vault_hash>/,
 // outside the synced vault.
 import * as fs from "node:fs";
+import { setTimeout, clearTimeout } from "node:timers";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
@@ -255,7 +256,6 @@ export class NativeVaultBackend implements SyncBackend {
     const ledgerSeen = { n: 0 };
     let lastPolicy = "";
     const pending = new Map<string, NodeJS.Timeout>();
-    const self = this;
 
     const prime = async () => {
       const ents = await this.jail.list("", true).catch(() => []);
@@ -313,7 +313,7 @@ export class NativeVaultBackend implements SyncBackend {
       watcher = fs.watch(this.jail.root, { recursive: true }, (_ev, f) => {
         if (!f) return;
         const rel = f.toString().split(path.sep).join("/").normalize("NFC");
-        if (!self.mutant.syncTempFiles && STAGING_RE.test(rel)) return;     // temp names absorbed: only the rename target counts
+        if (!this.mutant.syncTempFiles && STAGING_RE.test(rel)) return;     // temp names absorbed: only the rename target counts
         if (rel.split("/")[0] === ".trash") return;
         const t = pending.get(rel);
         if (t) clearTimeout(t);
@@ -321,7 +321,8 @@ export class NativeVaultBackend implements SyncBackend {
       });
     });
     const close = () => { closed = true; watcher?.close(); for (const t of pending.values()) clearTimeout(t); const w = wake; wake = null; w?.(); };
-    this.closers.add(close);
+    const closers = this.closers;
+    closers.add(close);
 
     return {
       [Symbol.asyncIterator](): AsyncIterator<BackendEvent> {
@@ -332,7 +333,7 @@ export class NativeVaultBackend implements SyncBackend {
             if (queue.length) return { value: queue.shift()!, done: false };
             return { value: undefined, done: true };
           },
-          async return() { close(); self.closers.delete(close); return { value: undefined, done: true }; },
+          async return() { close(); closers.delete(close); return { value: undefined, done: true }; },
         };
       },
     };
@@ -455,7 +456,7 @@ export class NativeVaultBackend implements SyncBackend {
   }
   /** Last local write-log line for (path, hash): the agent on this machine that produced these bytes. */
   findWrite(rel: string, h: string): WriteLogLine | undefined {
-    let txt = "";
+    let txt: string;
     try { txt = fs.readFileSync(this.writeLog, "utf8"); } catch { return undefined; }
     const lines = txt.split("\n");
     for (let i = lines.length - 1; i >= 0 && i >= lines.length - 5000; i--) {
@@ -466,7 +467,7 @@ export class NativeVaultBackend implements SyncBackend {
   }
   /** Agents on this machine that wrote `rel` within `windowMs` (writers-per-doc limit without presence). */
   recentWriters(rel: string, windowMs: number): string[] {
-    let txt = "";
+    let txt: string;
     try { txt = fs.readFileSync(this.writeLog, "utf8"); } catch { return []; }
     const t = this.now(), out = new Set<string>();
     const lines = txt.split("\n");

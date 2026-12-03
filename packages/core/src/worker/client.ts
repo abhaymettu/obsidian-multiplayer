@@ -197,7 +197,7 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
     readonly roomIdB64u: string;
     constructor(room: string) { this.roomIdB64u = room; }
     private get s(): ShareSnap | undefined { return snaps.get(this.roomIdB64u); }
-    get role(): Role { return (this.s?.role ?? 1) as Role; }
+    get role(): Role { return (this.s?.role ?? 1); }
     get state(): ShareHandle["state"] { return this.s?.state ?? "offline"; }
     get rootPath(): string | undefined { return this.s?.rootPath; }
     private async call<T>(m: string, ...a: unknown[]): Promise<T> { return (await rpcNow()).call<T>("call", this.roomIdB64u, m, a); }
@@ -273,7 +273,7 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
     async resume() {
       if (!gen) {
         // start only when there is a share to run (4.3 item 1: nothing instantiates at plugin load)
-        let any = false;
+        let any: boolean;
         try { const b = await o.keys.get("shares"); any = !!b && (JSON.parse(utf8(b)) as unknown[]).length > 0; } catch { any = false; }
         if (!any) return;
       }
@@ -282,8 +282,8 @@ export function createWorkerEngine(o: WorkerEngineOptions): WorkerEngine {
     async dispose() {
       disposed = true; const g = gen; if (!g) return;
       // a Worker stuck in a decode never answers: give it 1 s to persist, then terminate it anyway
-      let t: unknown; const late = new Promise<void>((r) => { t = setTimeout(r, 1000); });
-      await Promise.race([g.rpc.call("dispose").catch(() => undefined), late]); clearTimeout(t as ReturnType<typeof setTimeout>); kill(g);
+      let t: unknown; const late = new Promise<void>((r) => { t = o.clock.setTimeout(r, 1000); });
+      await Promise.race([g.rpc.call("dispose").catch(() => undefined), late]); o.clock.clearTimeout(t); kill(g);
     },
     on(ev, cb) { listeners[ev].add(cb); return () => listeners[ev].delete(cb); },
     async memory() { return gen ? gen.rpc.call<number | null>("memory") : null; },

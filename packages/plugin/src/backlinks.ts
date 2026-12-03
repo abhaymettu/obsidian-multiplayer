@@ -59,8 +59,8 @@ export class BacklinkRewriter implements BacklinkHook {
 
   private ask(): void {
     this.asking = true;
-    const frag = document.createDocumentFragment();
-    frag.createEl("div", { text: "A shared note was renamed. Update links to it in your other notes?" });
+    const frag = createFragment();
+    frag.createDiv({ text: "A shared note was renamed. Update links to it in your other notes?" });
     const row = frag.createDiv({ cls: "obmp-notice-row" });
     const yes = row.createEl("button", { text: "Update links", cls: "mod-cta" });
     const no = row.createEl("button", { text: "Not now" });

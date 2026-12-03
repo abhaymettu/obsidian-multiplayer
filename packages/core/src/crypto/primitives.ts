@@ -15,9 +15,12 @@ import { A, cat, isZero } from "../util/bytes.js";
  */
 type NodeHash = { update(b: Uint8Array): NodeHash; digest(): Uint8Array };
 type NodeAead = { setAAD(b: Uint8Array, o: { plaintextLength: number }): void; update(b: Uint8Array): Uint8Array; final(): Uint8Array; getAuthTag(): Uint8Array; setAuthTag(t: Uint8Array): void };
+/** Node's process (absent in a browser or a Worker); only its getBuiltinModule is used here */
+declare const process: { getBuiltinModule?: (n: string) => unknown } | undefined;
+const proc = typeof process === "undefined" ? undefined : process;
 type NodeSym = { createHash(a: string): NodeHash; createHmac(a: string, k: Uint8Array): NodeHash; createCipheriv(a: string, k: Uint8Array, iv: Uint8Array, o: { authTagLength: number }): NodeAead; createDecipheriv(a: string, k: Uint8Array, iv: Uint8Array, o: { authTagLength: number }): NodeAead };
 const nodeSym: NodeSym | null = (() => {
-  try { const p = (globalThis as { process?: { getBuiltinModule?: (n: string) => unknown } }).process; return (p?.getBuiltinModule?.("node:crypto") as NodeSym | undefined) ?? null; } catch { return null; }
+  try { return (proc?.getBuiltinModule?.("node:crypto") as NodeSym | undefined) ?? null; } catch { return null; }
 })();
 const own = (b: Uint8Array): Uint8Array => new Uint8Array(b);   // fresh, exactly-sized buffer (Node may hand back a pooled view)
 const nSha = (b: Uint8Array): Uint8Array => own(nodeSym!.createHash("sha256").update(b).digest());
@@ -119,7 +122,7 @@ export const edPub = (seed: Uint8Array): Uint8Array => ed25519.getPublicKey(seed
  */
 type NodeCrypto = { createPrivateKey(o: unknown): unknown; createPublicKey(o: unknown): unknown; sign(a: null, m: Uint8Array, k: unknown): Uint8Array; verify(a: null, m: Uint8Array, k: unknown, s: Uint8Array): boolean };
 const nodeCrypto: NodeCrypto | null = (() => {
-  try { const p = (globalThis as { process?: { getBuiltinModule?: (n: string) => unknown } }).process; return (p?.getBuiltinModule?.("node:crypto") as NodeCrypto | undefined) ?? null; } catch { return null; }
+  try { return (proc?.getBuiltinModule?.("node:crypto") as NodeCrypto | undefined) ?? null; } catch { return null; }
 })();
 let nativeOn = nodeCrypto !== null;
 /** Tests: force the noble path (false) or the native path where available (true). Returns whether native is active. */

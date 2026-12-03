@@ -13,7 +13,7 @@ export class BidiWidget extends WidgetType {
     return o.ch === this.ch;
   }
   toDOM(view: EditorView): HTMLElement {
-    return bidiPill(view.dom.ownerDocument, this.ch);
+    return bidiPill(this.ch);
   }
 }
 

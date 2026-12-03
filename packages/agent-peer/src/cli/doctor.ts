@@ -8,6 +8,7 @@ import { keyPath, listAliases } from "../keystore.js";
 import { parseInvite } from "../../../core/src/crypto/obre1.js";
 import { decodeCapCert } from "../../../core/src/wire/index.js";
 import { ignoredByDefault } from "../convention/ignore.js";
+import { nodeHttp } from "../node/http.js";
 
 export interface DoctorReport {
   leaks: Array<{ file: string; what: string }>; warnings: string[];
@@ -24,7 +25,7 @@ export async function doctor(o: { home: string; env: NodeJS.ProcessEnv; cwd: str
     const ok = (st.mode & 0o077) === 0;
     const k: DoctorReport["keys"][number] = { alias: a, mode: (st.mode & 0o777).toString(8), ok };
     try {
-      const exp = decodeCapCert(parseInvite(fs.readFileSync(keyPath(o.home, a), "utf8").trim()).body.certs[0]!).expiresAt;
+      const exp = decodeCapCert(parseInvite(fs.readFileSync(keyPath(o.home, a), "utf8").trim()).body.certs[0]).expiresAt;
       k.expires = exp === 0n ? null : new Date(Number(exp) * 1000).toISOString();
       k.expired = exp !== 0n && Number(exp) * 1000 <= Date.now();
       if (k.expired) r.warnings.push(`key ${a} expired ${k.expires}; ask its sponsor for a new key, then obmp-agent remove ${a} && obmp-agent add ${a} --stdin`);
@@ -35,15 +36,15 @@ export async function doctor(o: { home: string; env: NodeJS.ProcessEnv; cwd: str
   if (o.online) {
     const base = (o.relay || o.env.OBMP_RELAY || "https://mp-relay.abhaymettu.com").trim().replace(/^ws(s?):/, "http$1:").replace(/\/+$/, "");
     try {
-      const res = await fetch(`${base}/v1/health`, { signal: AbortSignal.timeout(o.fetchMs ?? 5000), cache: "no-store" });
-      r.relay = res.ok ? { url: base, ok: true } : { url: base, ok: false, error: `relay answered HTTP ${res.status}` };
+      const res = await nodeHttp(`${base}/v1/health`, { timeoutMs: o.fetchMs ?? 5000 });
+      r.relay = res.status >= 200 && res.status < 300 ? { url: base, ok: true } : { url: base, ok: false, error: `relay answered HTTP ${res.status}` };
     } catch (e) { r.relay = { url: base, ok: false, error: `relay unreachable: ${(e as Error).cause ? String(((e as Error).cause as Error).message ?? (e as Error).cause) : (e as Error).message}` }; }
     if (!r.relay.ok) r.warnings.push(`${r.relay.error} (${base}); check the URL, your network, or self-host one (relay/SELF-HOST.md)`);
   }
   if (o.vault) {
     let symlinks = 0, hidden = 0;
     const walk = (abs: string, rel: string, depth: number) => {
-      let ents: fs.Dirent[] = [];
+      let ents: fs.Dirent[];
       try { ents = fs.readdirSync(abs, { withFileTypes: true }); } catch { return; }
       for (const e of ents) {
         const p = rel ? `${rel}/${e.name}` : e.name;
@@ -59,7 +60,7 @@ export async function doctor(o: { home: string; env: NodeJS.ProcessEnv; cwd: str
   if (o.env.OBMP_KEY) r.warnings.push("OBMP_KEY is set: the key is visible in /proc/<pid>/environ; prefer OBMP_KEY_FILE or a stored alias");
   const candidates = new Set<string>();
   const addDir = (dir: string, depth: number) => {
-    let ents: fs.Dirent[] = [];
+    let ents: fs.Dirent[];
     try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of ents) {
       const p = path.join(dir, e.name);

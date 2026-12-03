@@ -5,7 +5,7 @@
 // stats two other spellings of its name. Any failure falls back to the platform guess.
 export type ProbeAdapter = {
   write(path: string, data: string): Promise<void>;
-  stat(path: string): Promise<unknown | null>;
+  stat(path: string): Promise<unknown>;
   remove(path: string): Promise<void>;
 };
 export type Volume = { caseInsensitive: boolean; normInsensitive: boolean };

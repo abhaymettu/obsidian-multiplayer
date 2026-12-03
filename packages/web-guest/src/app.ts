@@ -10,7 +10,8 @@ import type { Engine, EngineEvent, ShareHandle } from "../../plugin/src/api";
 import { createEngine } from "../../plugin/src/engine-factory";
 import { RemoteBinding, bindingExtensions } from "../../plugin/src/shared/binding";
 import { type InviteInfo, parseInvite } from "../../plugin/src/shared/invite";
-import { browserClock, cryptoRandom, fetchTransport, memoryKeyPort, memoryStorePort, wsBase } from "../../plugin/src/shared/net";
+import { browserClock, cryptoRandom, memoryKeyPort, memoryStorePort, wsBase } from "../../plugin/src/shared/net";
+import { fetchTransport } from "./http";
 import { type PeerView, badgeEl, initialsOf, peerIndex, hashIndex, settleAgentShapes, shapeSvg, trustPresence } from "../../plugin/src/shared/presence";
 import { bidiPills } from "../../plugin/src/shared/bidi-cm";
 import { spellBidi, uriVerdict } from "../../plugin/src/shared/shield";
@@ -19,21 +20,18 @@ import type { PolicyView } from "@obsidian-mp/core";
 const STATUS: Record<ShareHandle["state"], string> = { live: "Live", "catching-up": "Catching up", offline: "Offline", detached: "Paused" };
 
 function relayUrl(): string {
-  return document.querySelector<HTMLMetaElement>('meta[name="obmp-relay"]')?.content || "https://mp-relay.abhaymettu.com";
+  return activeDocument.querySelector<HTMLMetaElement>('meta[name="obmp-relay"]')?.content || "https://mp-relay.abhaymettu.com";
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text != null) e.textContent = text;
-  return e;
+  return createEl(tag, { cls, text });
 }
 
 function applyTheme(): void {
   const mq = matchMedia("(prefers-color-scheme: dark)");
   const set = () => {
-    document.body.classList.toggle("theme-dark", mq.matches);
-    document.body.classList.toggle("theme-light", !mq.matches);
+    activeDocument.body.classList.toggle("theme-dark", mq.matches);
+    activeDocument.body.classList.toggle("theme-light", !mq.matches);
   };
   set();
   mq.addEventListener("change", set);
@@ -131,7 +129,6 @@ export function startGuest(root: HTMLElement, fragment: string): void {
   app.append(bar, body);
   root.appendChild(app);
 
-  let myName = "";
   let joined = !canEdit;
   let engine: Engine | null = null;
   let handle: ShareHandle | null = null;
@@ -170,7 +167,7 @@ export function startGuest(root: HTMLElement, fragment: string): void {
   };
   const glyph = (shape: number) => {
     const g = el("span", `obmp-agent-glyph obmp-c${shape}`);
-    g.appendChild(shapeSvg(document, shape, "obmp-shape"));
+    g.appendChild(shapeSvg(activeDocument, shape, "obmp-shape"));
     return g;
   };
   const renderPop = () => {
@@ -181,7 +178,7 @@ export function startGuest(root: HTMLElement, fragment: string): void {
     if (people.length) pop.appendChild(el("div", "g-pop-title", "People"));
     for (const p of people) {
       const row = el("div", "g-row");
-      row.appendChild(badgeEl(document, p, "obmp-avatar"));
+      row.appendChild(badgeEl(activeDocument, p, "obmp-avatar"));
       row.appendChild(el("span", "g-row-name", spellBidi(p.name || "Guest")));
       pop.appendChild(row);
     }
@@ -205,8 +202,8 @@ export function startGuest(root: HTMLElement, fragment: string): void {
     renderPop();
   };
   peersEl.addEventListener("click", () => setPop(pop.hidden));
-  document.addEventListener("keydown", (e) => e.key === "Escape" && !pop.hidden && setPop(false));
-  document.addEventListener("pointerdown", (e) => {
+  activeDocument.addEventListener("keydown", (e) => e.key === "Escape" && !pop.hidden && setPop(false));
+  activeDocument.addEventListener("pointerdown", (e) => {
     if (!pop.hidden && !pop.contains(e.target as Node) && !peersEl.contains(e.target as Node)) setPop(false);
   });
 
@@ -215,7 +212,7 @@ export function startGuest(root: HTMLElement, fragment: string): void {
     const online = new Set(peers.map((p) => p.capIdB64u));
     for (const p of peers) {
       const chip = el("span", p.agent ? "g-chip g-chip-agent" : "g-chip");
-      chip.appendChild(p.agent ? glyph(peerIndex(p)) : badgeEl(document, p));
+      chip.appendChild(p.agent ? glyph(peerIndex(p)) : badgeEl(activeDocument, p));
       if (p.agent) chip.appendChild(el("span", "obmp-ai-tag", "AI"));
       if (p.name) chip.appendChild(el("span", "g-chip-name", spellBidi(p.name)));
       if (p.path && files.length > 1) chip.title = spellBidi(p.path);
@@ -292,7 +289,7 @@ export function startGuest(root: HTMLElement, fragment: string): void {
 
   const connect = async (name: string) => {
     engine = await makeEngine(name);
-    handle = (await engine.mountShare(invite, "")) as ShareHandle;
+    handle = (await engine.mountShare(invite, ""));
     statusEl.textContent = STATUS[handle.state];
     statusEl.dataset.state = handle.state;
     app.dataset.state = handle.state;
@@ -318,7 +315,7 @@ export function startGuest(root: HTMLElement, fragment: string): void {
     const host = el("div", "g-editor");
     doc.appendChild(host);
     nameEl.textContent = spellBidi((path.split("/").pop() ?? path).replace(/\.md$/, "")) || "Shared note";
-    const binding = new RemoteBinding({ docId: new Uint8Array(16), fenceGuard: false, dark: () => document.body.classList.contains("theme-dark") });
+    const binding = new RemoteBinding({ docId: new Uint8Array(16), fenceGuard: false, dark: () => activeDocument.body.classList.contains("theme-dark") });
     const editable = new Compartment();
     const ro = !canEdit || !joined;
     const view = new EditorView({
@@ -404,7 +401,7 @@ export function startGuest(root: HTMLElement, fragment: string): void {
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter") go();
     });
-    dlg.addEventListener("cancel", () => setTimeout(() => dlg.remove(), 0));
+    dlg.addEventListener("cancel", () => window.setTimeout(() => dlg.remove(), 0));
     dlg.append(label, input, btn);
     app.appendChild(dlg);
     dlg.showModal();
@@ -412,7 +409,6 @@ export function startGuest(root: HTMLElement, fragment: string): void {
   };
 
   const join = async (name: string) => {
-    myName = name;
     // Same engine, new presence name: an edit link is single-use (B5), so a fresh engine could not mount it again.
     engine?.setName?.(name, initialsOf(name));
     joined = true;
@@ -435,8 +431,8 @@ export function startGuest(root: HTMLElement, fragment: string): void {
 
   // The guest keeps nothing to persist, so `hidden` leaves the socket alone. A socket that went silent while the
   // page slept (iOS suspension: OPEN, no RST or FIN) is found on `visible` by resume()'s 1,500 ms PING probe (SPEC 4.4).
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") void engine?.resume();
+  activeDocument.addEventListener("visibilitychange", () => {
+    if (activeDocument.visibilityState === "visible") void engine?.resume();
   });
 
   void (async () => {
@@ -455,7 +451,7 @@ function pickFirst(files: string[]): string {
 
 /** Mod-click on a link opens it in a new tab with rel="noreferrer noopener" (SPEC 9), only when the URI
  * allowlist says external (http, https, mailto): javascript:, data:, obsidian:// and the rest never open (AINV-08). */
-const LINK_RE = /\]\(\s*<?([^\s)>]+)>?[^)\n]*\)|<((?:https?|mailto):[^\s>]+)>|((?:https?:\/\/|mailto:)[^\s<>()\[\]"']+)/g;
+const LINK_RE = /\]\(\s*<?([^\s)>]+)>?[^)\n]*\)|<((?:https?|mailto):[^\s>]+)>|((?:https?:\/\/|mailto:)[^\s<>()[\]"']+)/g;
 export function linkAt(text: string, offset: number): string | null {
   for (const m of text.matchAll(LINK_RE)) {
     const from = m.index ?? 0;
@@ -475,11 +471,7 @@ function linkOpener(): Extension {
       if (!href) return false;
       e.preventDefault();
       if (uriVerdict(href) !== "external") return true;
-      const a = document.createElement("a");
-      a.href = href;
-      a.target = "_blank";
-      a.rel = "noreferrer noopener";
-      a.referrerPolicy = "no-referrer";
+      const a = createEl("a", { attr: { href, target: "_blank", rel: "noreferrer noopener", referrerpolicy: "no-referrer" } });
       a.click();
       return true;
     },

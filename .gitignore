@@ -7,3 +7,6 @@ coverage/
 *.tsbuildinfo
 .vitest-cache/
 tests/kill-suite/harness/.bundle/
+# root copies of the plugin build (pnpm build), for the community directory build check
+/main.js
+/styles.css

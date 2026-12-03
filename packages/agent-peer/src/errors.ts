@@ -19,6 +19,8 @@ export class AgentError extends Error {
   toJSON() { return { error: { code: this.code, exit: this.exit, message: this.message, version: this.version, retry_after_ms: this.retryAfterMs } }; }
 }
 export const err = (code: string, message: string, extra?: { retryAfterMs?: number; version?: string }) => new AgentError(code, message, extra);
+/** The `code` of a thrown value, whatever threw it. */
+export const codeOf = (e: unknown): unknown => (typeof e === "object" && e !== null && "code" in e ? e.code : undefined);
 export function asAgentError(e: unknown): AgentError {
   if (e instanceof AgentError) return e;
   return new AgentError("INTERNAL", e instanceof Error ? e.message : String(e));

@@ -7,7 +7,7 @@ const te = new TextEncoder();
 
 export function safeParse(text: string): unknown {
   let v: unknown;
-  try { v = JSON.parse(text, function (k, val) { if (BAD_KEYS.has(k)) throw new Error(`refused key ${k}`); return val; }); }
+  try { v = JSON.parse(text, function (k, val: unknown) { if (BAD_KEYS.has(k)) throw new Error(`refused key ${k}`); return val; }); }
   catch (e) { throw err("INVALID_CONTENT", `not one JSON value: ${(e as Error).message}`); }
   return v;
 }

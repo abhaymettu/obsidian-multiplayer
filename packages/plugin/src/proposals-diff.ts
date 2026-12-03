@@ -22,7 +22,7 @@ function myers(A: string[], B: string[], maxD: number): Row[] | null {
   const trace: Int32Array[] = [];
   for (let d = 0; d <= Math.min(max, maxD); d++) {
     for (let k = -d; k <= d; k += 2) {
-      let x = k === -d || (k !== d && V[off + k - 1]! < V[off + k + 1]!) ? V[off + k + 1]! : V[off + k - 1]! + 1;
+      let x = k === -d || (k !== d && V[off + k - 1] < V[off + k + 1]) ? V[off + k + 1] : V[off + k - 1] + 1;
       let y = x - k;
       while (x < N && y < M && A[x] === B[y]) {
         x++;
@@ -35,8 +35,8 @@ function myers(A: string[], B: string[], maxD: number): Row[] | null {
         let cx = N;
         let cy = M;
         for (let e = d; e > 0; e--) {
-          const prev = trace[e - 1]!;
-          const at = (kk: number) => prev[kk + e - 1]!;
+          const prev = trace[e - 1];
+          const at = (kk: number) => prev[kk + e - 1];
           const kk = cx - cy;
           const pk = kk === -e || (kk !== e && at(kk - 1) < at(kk + 1)) ? kk + 1 : kk - 1;
           const px = at(pk);
@@ -44,15 +44,15 @@ function myers(A: string[], B: string[], maxD: number): Row[] | null {
           const ins = pk === kk + 1; // the edit went down (insert B[py]) or right (delete A[px])
           const sx = ins ? px : px + 1;
           while (cx > sx) {
-            out.push({ op: " ", text: A[cx - 1]! });
+            out.push({ op: " ", text: A[cx - 1] });
             cx--;
             cy--;
           }
-          out.push(ins ? { op: "+", text: B[py]! } : { op: "-", text: A[px]! });
+          out.push(ins ? { op: "+", text: B[py] } : { op: "-", text: A[px] });
           cx = px;
           cy = py;
         }
-        while (cx > 0) out.push({ op: " ", text: A[--cx]! });
+        while (cx > 0) out.push({ op: " ", text: A[--cx] });
         return out.reverse();
       }
     }

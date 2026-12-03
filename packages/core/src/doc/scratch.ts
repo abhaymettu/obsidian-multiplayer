@@ -28,8 +28,7 @@ function wrap(cls: { prototype: object }, names: string[], getters: string[] = [
   for (const n of getters) {
     const d = Object.getOwnPropertyDescriptor(p, n);
     if (!d?.get || (d.get as { __obmpScratch?: boolean }).__obmpScratch) continue;
-    const g = d.get;
-    const f = function (this: object) { const r = g.call(this); if (scope && owned.has(this)) adoptValue(r); return r; };
+    const f = function (this: object) { const r: unknown = d.get?.call(this); if (scope && owned.has(this)) adoptValue(r); return r; };
     (f as { __obmpScratch?: boolean }).__obmpScratch = true;
     Object.defineProperty(p, n, { ...d, get: f });
   }
@@ -42,7 +41,7 @@ wrap(LoroTreeNode, ["parent", "children", "createNode"], ["data"]);
 
 function freeAll(list: Wasm[]) {
   // handles first, the docs they hold last (reverse adoption order); a doc the code already freed is skipped
-  for (let i = list.length - 1; i >= 0; i--) { const h = list[i]!; if (h.__wbg_ptr) { try { h.free(); } catch { /* already gone */ } } }
+  for (let i = list.length - 1; i >= 0; i--) { const h = list[i]; if (h.__wbg_ptr) { try { h.free(); } catch { /* already gone */ } } }
   list.length = 0;
 }
 /** A bag of scratch objects filled over several synchronous `run`s (code that awaits between uses of one fork):

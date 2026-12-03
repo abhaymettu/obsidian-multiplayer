@@ -11,7 +11,7 @@
 // beats delete). Different cells always land; one cell is one LWW value on every peer. Fields are stored and projected
 // byte-exact, so every projected field is a value some writer wrote (I-CSV-3) and core never parses formulas (3.3).
 import type { LoroDoc, LoroMap } from "loro-crdt";
-import { vvAt, vvOf } from "./vv.js";
+import { vvOf } from "./vv.js";
 
 export const CSV_MAX_BYTES = 2 * 1024 * 1024, CSV_MAX_CELLS = 200_000, MAX_COLS = 512;
 export const isCsv = (path: string) => /\.(csv|tsv)$/i.test(path);
@@ -92,9 +92,9 @@ export function ingestCsv(doc: LoroDoc, text: string, delim0?: string): "ok" | "
   const curCols = cols.toArray() as string[];
   const used = new Set<string>();
   const want = header.map((name) => { const c = curCols.find((id) => !used.has(id) && String(cells.get(HDR + US + id) ?? "") === name); if (c) used.add(c); return c ?? null; });
-  for (let i = curCols.length - 1; i >= 0; i--) if (!used.has(curCols[i]!)) cols.delete(i, 1);
+  for (let i = curCols.length - 1; i >= 0; i--) if (!used.has(curCols[i])) cols.delete(i, 1);
   want.forEach((id, i) => {
-    if (id === null) { const nid = gen("c"); cols.insert(i, nid); cells.set(HDR + US + nid, header[i]!); want[i] = nid; return; }
+    if (id === null) { const nid = gen("c"); cols.insert(i, nid); cells.set(HDR + US + nid, header[i]); want[i] = nid; return; }
     const arr = cols.toArray() as string[]; const j = arr.indexOf(id);
     if (j !== i) cols.move(j, i);
   });
@@ -110,16 +110,16 @@ export function ingestCsv(doc: LoroDoc, text: string, delim0?: string): "ok" | "
   for (let i = 0; i < p; i++) match[i] = i;
   for (let i = 0; i < s; i++) match[newS.length - 1 - i] = oldS.length - 1 - i;
   const pos = new Map<string, number[]>();
-  for (let i = p; i < oldS.length - s; i++) { const a = pos.get(oldS[i]!); if (a) a.push(i); else pos.set(oldS[i]!, [i]); }
+  for (let i = p; i < oldS.length - s; i++) { const a = pos.get(oldS[i]); if (a) a.push(i); else pos.set(oldS[i], [i]); }
   let last = p - 1;
   for (let j = p; j < newS.length - s; j++) {
-    const a = pos.get(newS[j]!); if (!a) continue;
-    while (a.length && a[0]! <= last) a.shift();
+    const a = pos.get(newS[j]); if (!a) continue;
+    while (a.length && a[0] <= last) a.shift();
     if (a.length) { match[j] = a.shift()!; last = match[j]!; }
   }
   // gaps: runs of unmatched new rows between matched anchors; unmatched old rows in the same gap become edits, then deletes
   const setRow = (rid: string, fields: string[]) => {
-    fields.forEach((f, i) => { const k = rid + US + colIds[i]!; const was = cells.get(k); if (f === "" ? was !== undefined : was !== f) { if (f === "") cells.delete(k); else cells.set(k, f); } });
+    fields.forEach((f, i) => { const k = rid + US + colIds[i]; const was = cells.get(k); if (f === "" ? was !== undefined : was !== f) { if (f === "") cells.delete(k); else cells.set(k, f); } });
     rowmeta.set(rid, token);
   };
   type Gap = { afterOld: number; news: number[]; olds: number[] };
@@ -127,8 +127,8 @@ export function ingestCsv(doc: LoroDoc, text: string, delim0?: string): "ok" | "
   let prevOld = -1, curGap: Gap = { afterOld: -1, news: [], olds: [] };
   const close = (nextOld: number) => { for (let i = prevOld + 1; i < nextOld; i++) curGap.olds.push(i); if (curGap.news.length || curGap.olds.length) gaps.push(curGap); };
   for (let j = 0; j < newS.length; j++) {
-    if (match[j]! < 0) { curGap.news.push(j); continue; }
-    close(match[j]!); prevOld = match[j]!; curGap = { afterOld: prevOld, news: [], olds: [] };
+    if (match[j] < 0) { curGap.news.push(j); continue; }
+    close(match[j]); prevOld = match[j]!; curGap = { afterOld: prevOld, news: [], olds: [] };
   }
   close(oldS.length);
   const orderIdx = () => { const mp = new Map<string, number>(); (order.toArray() as string[]).forEach((rid, i) => mp.set(rid, i)); return mp; };
@@ -136,10 +136,10 @@ export function ingestCsv(doc: LoroDoc, text: string, delim0?: string): "ok" | "
   const inserts: Array<{ after: string | null; rows: number[] }> = [];
   for (const g of gaps) {
     const k = Math.min(g.news.length, g.olds.length);
-    for (let i = 0; i < k; i++) setRow(cur[g.olds[i]!]!, next[g.news[i]!]!);
-    for (let i = k; i < g.olds.length; i++) { const rid = cur[g.olds[i]!]!; if (rowmeta.get(rid) === undefined) rowmeta.set(rid, token); rowmeta.set(rid + US + "del", rowmeta.get(rid)!); }
+    for (let i = 0; i < k; i++) setRow(cur[g.olds[i]], next[g.news[i]]);
+    for (let i = k; i < g.olds.length; i++) { const rid = cur[g.olds[i]]; if (rowmeta.get(rid) === undefined) rowmeta.set(rid, token); rowmeta.set(rid + US + "del", rowmeta.get(rid)!); }
     if (g.news.length > k) {
-      const anchor = k > 0 ? cur[g.olds[k - 1]!]! : g.afterOld >= 0 ? cur[g.afterOld]! : null;
+      const anchor = k > 0 ? cur[g.olds[k - 1]] : g.afterOld >= 0 ? cur[g.afterOld] : null;
       inserts.push({ after: anchor, rows: g.news.slice(k) });
     }
   }
@@ -148,7 +148,7 @@ export function ingestCsv(doc: LoroDoc, text: string, delim0?: string): "ok" | "
     inserts.sort((a, b) => (b.after === null ? -1 : idx.get(b.after)!) - (a.after === null ? -1 : idx.get(a.after)!));
     for (const ins of inserts) {
       const at = ins.after === null ? 0 : idx.get(ins.after)! + 1;
-      for (let i = ins.rows.length - 1; i >= 0; i--) { const rid = gen("r"); order.insert(at, rid); setRow(rid, next[ins.rows[i]!]!); }
+      for (let i = ins.rows.length - 1; i >= 0; i--) { const rid = gen("r"); order.insert(at, rid); setRow(rid, next[ins.rows[i]]); }
     }
   }
   return "ok";
@@ -171,9 +171,9 @@ function ingestKeyed(doc: LoroDoc, next: string[][], colIds: string[], token: st
   const curSet = new Set(cur);
   for (const rid of cur) if (!want.has(rid)) { if (rowmeta.get(rid) === undefined) rowmeta.set(rid, token); rowmeta.set(rid + US + "del", rowmeta.get(rid)!); }
   ids.forEach((rid, j) => {
-    const fields = next[j]!;
+    const fields = next[j];
     if (curSet.has(rid) && ser(rid) === fields.join(US)) return;
-    fields.forEach((f, i) => { const k = rid + US + colIds[i]!; const was = cells.get(k); if (f === "" ? was !== undefined : was !== f) { if (f === "") cells.delete(k); else cells.set(k, f); } });
+    fields.forEach((f, i) => { const k = rid + US + colIds[i]; const was = cells.get(k); if (f === "" ? was !== undefined : was !== f) { if (f === "") cells.delete(k); else cells.set(k, f); } });
     rowmeta.set(rid, token);
   });
   const firstIdx = () => { const mp = new Map<string, number>(); (order.toArray() as string[]).forEach((rid, i) => { if (!mp.has(rid)) mp.set(rid, i); }); return mp; };
@@ -194,6 +194,6 @@ function ingestKeyed(doc: LoroDoc, next: string[][], colIds: string[], token: st
   runs.sort((a, b) => (b.after === null ? -1 : idx.get(b.after)!) - (a.after === null ? -1 : idx.get(a.after)!));
   for (const r of runs) {
     const at = r.after === null ? 0 : idx.get(r.after)! + 1;
-    for (let i = r.ids.length - 1; i >= 0; i--) order.insert(at, r.ids[i]!);
+    for (let i = r.ids.length - 1; i >= 0; i--) order.insert(at, r.ids[i]);
   }
 }

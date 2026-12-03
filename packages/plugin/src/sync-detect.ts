@@ -10,6 +10,6 @@ export type SyncPlugin = { enabled?: boolean; instance?: SyncInst } | null | und
 
 export function syncScope(sync: SyncPlugin): SyncScope {
   const on = !!sync?.enabled && !!sync.instance?.vaultId;   // core plugin on but no remote vault: Sync is not running
-  return { on, ignore: on ? [...(sync!.instance!.ignoreFolders ?? sync!.instance!.filter?.ignoreFolders ?? [])] : [] };
+  return { on, ignore: on ? [...(sync.instance!.ignoreFolders ?? sync.instance!.filter?.ignoreFolders ?? [])] : [] };
 }
 export function syncCovers(sync: SyncPlugin, root: string): boolean { return scopeCovers(syncScope(sync), root); }

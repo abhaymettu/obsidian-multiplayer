@@ -54,7 +54,7 @@ export function guardImportMeta(m: ReturnType<typeof decodeImportBlobMeta>, byte
   let ops = 0;
   for (const vv of [m.partialStartVersionVector, m.partialEndVersionVector]) {
     const j = vv.toJSON() as Map<string, number>;
-    const n = j instanceof Map ? j.size : Object.keys(j as object).length;
+    const n = j instanceof Map ? j.size : Object.keys(j).length;
     if (n > IMPORT_BOUNDS.maxPeers) return `version vector peers ${n}`;
   }
   const st = m.partialStartVersionVector.toJSON() as Map<string, number>, en = m.partialEndVersionVector.toJSON() as Map<string, number>;
@@ -144,9 +144,9 @@ export function guardReusedOpIds(doc: LoroDoc, update: Uint8Array, decoded?: Ret
     for (const [p, c] of have) { const len = Math.min(c, cut.get(p) ?? c); if (len > 0) base.push({ id: { peer: p as `${number}`, counter: 0 }, len }); }
     if (base.length) {
       try { scratch.import(doc.export({ mode: "updates-in-range", spans: base })); }
-      catch (e) { rethrowTrap(e); return `reused OpId overlap on peer ${overlaps[0]!.peer}: causal base unreadable`; }
+      catch (e) { rethrowTrap(e); return `reused OpId overlap on peer ${overlaps[0].peer}: causal base unreadable`; }
     }
-    try { scratch.import(update); } catch (e) { rethrowTrap(e); return `reused OpId overlap on peer ${overlaps[0]!.peer}: incoming span unreadable`; }
+    try { scratch.import(update); } catch (e) { rethrowTrap(e); return `reused OpId overlap on peer ${overlaps[0].peer}: incoming span unreadable`; }
     for (const ov of overlaps) {
       const len = ov.to - ov.from;
       let before: string, incoming: string;
@@ -204,7 +204,7 @@ function judgeIn(base: LoroDoc, updates: Uint8Array[], keep: (i: number, s: Scra
   const out: boolean[] = [];
   try {
     for (let i = 0; i < updates.length; i++) {
-      const u = updates[i]!;
+      const u = updates[i];
       const { spans, changes, error } = readEntry(fork, u);
       const ok = keep(i, { spans, changes, error }, fork);
       out.push(ok);
@@ -284,10 +284,10 @@ export class Shadows {
       const d = e.doc;
       let ok = false, pending = false;
       try {
-        scratchScope(() => { const r = readEntry(d, updates[i]!); pending = r.pending; ok = keep(i, { spans: r.spans, changes: r.changes, error: r.error }, d); });
+        scratchScope(() => { const r = readEntry(d, updates[i]); pending = r.pending; ok = keep(i, { spans: r.spans, changes: r.changes, error: r.error }, d); });
       } catch (err) { this.drop(key); throw err; }
       out.push(ok);
-      if (ok) accepted.push(updates[i]!);
+      if (ok) accepted.push(updates[i]);
       if (!ok || pending) { this.drop(key); e = null; }
     }
     return out;

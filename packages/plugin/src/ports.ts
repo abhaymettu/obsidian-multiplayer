@@ -66,7 +66,7 @@ export function vaultDiskPort(
   return {
     caseInsensitive: volume.caseInsensitive,   // P0-8: from the boot probe (volume-probe.ts), Android included
     normInsensitive: volume.normInsensitive,
-    illegalChars: Platform.isWin ? /[<>:"/\\|?*\x00]/ : /[\x00/]/,
+    illegalChars: Platform.isWin ? /[<>:"/\\|?*\0]/ : /[\0/]/,
     async list(prefix) {
       const p = inShare(prefix);
       return vault
@@ -103,7 +103,7 @@ export function vaultDiskPort(
       }
       if (!(f instanceof TFile) || !expect) return "moved";
       if (isText(p)) {
-        let s: string | null = null;
+        let s: string | null;
         try {
           s = dec.decode(next);
         } catch {
@@ -140,7 +140,7 @@ export function vaultDiskPort(
     },
     async trash(path) {
       const f = vault.getAbstractFileByPath(inShare(path));
-      if (f) await vault.trash(f, false);
+      if (f) await app.fileManager.trashFile(f);   // the user's deleted-files setting decides where it goes
     },
     watch(cb) {
       // C35: default-ignored files (keys, .env*, credentials) never enter a share; a rename across the line is a
@@ -206,7 +206,7 @@ export function idbStorePort(dbName: string, idb: IDBFactory = indexedDB): Store
         };
         resolve(db);
       };
-      r.onerror = () => reject(r.error);
+      r.onerror = () => reject(r.error ?? new Error("IndexedDB open failed"));
     }));
   const k = (store: string, key: string) => `${store}/${key}`;
   const run = async <T>(mode: IDBTransactionMode, f: (s: IDBObjectStore) => IDBRequest): Promise<T> => {
@@ -216,8 +216,8 @@ export function idbStorePort(dbName: string, idb: IDBFactory = indexedDB): Store
         const tx = db.transaction("kv", mode);
         const req = f(tx.objectStore("kv"));
         req.onsuccess = () => resolve(req.result as T);
-        req.onerror = () => reject(req.error);
-        tx.onabort = () => reject(tx.error);
+        req.onerror = () => reject(req.error ?? new Error("IndexedDB request failed"));
+        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
       });
     };
     try {

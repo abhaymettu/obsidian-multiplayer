@@ -3,6 +3,7 @@
 // joiner, a checkpoint attester and a live peer reach the same verdict.
 import type { LoroDoc } from "loro-crdt";
 import { hex } from "../util/bytes.js";
+import { CONFIG_DIR } from "./ignore.js";
 
 /** Policy doc id `00 x15 || 01` (2.6): pinned, never projected, never evicted. */
 export const POLICY_DOC_ID = (() => { const b = new Uint8Array(16); b[15] = 1; return b; })();
@@ -28,8 +29,8 @@ const isMode = (m: unknown): m is Mode => m === "read" || m === "propose" || m =
 /** Effective setting of agent X (2.6): most restrictive layer wins. `null` = not registered. */
 export function effective(p: Policy, capHex: string, mut?: { sponsorOverridesOwner?: boolean }): { mode: Mode; state: State; rec: AgentRec } | null {
   const a = p.agents[capHex]; if (!a || !(a.cert instanceof Uint8Array)) return null;
-  const sm: Mode = isMode(a.sponsor?.mode) ? a.sponsor!.mode! : "editor";
-  const om: Mode = isMode(a.owner?.mode_max) ? a.owner!.mode_max! : "editor";
+  const sm: Mode = isMode(a.sponsor?.mode) ? a.sponsor.mode : "editor";
+  const om: Mode = isMode(a.owner?.mode_max) ? a.owner.mode_max : "editor";
   const mode = mut?.sponsorOverridesOwner ? sm : (RANK[sm] <= RANK[om] ? sm : om);
   const state: State = a.sponsor?.state === "removed" ? "removed"
     : mut?.sponsorOverridesOwner ? (a.sponsor?.state === "paused" ? "paused" : "live")
@@ -81,7 +82,7 @@ export function judgeAR1(before: Policy, after: Policy, au: Author, verifySponso
     const m = /^agents\.([0-9a-f]+)\.(.+)$/.exec(k);
     if (!m) return `member wrote ${k}`;
     const [, x, field] = m as unknown as [string, string, string];
-    const top = field.split(".")[0]!;
+    const top = field.split(".")[0];
     if (!(MEMBER_KEYS.has(top) || top === "sponsor")) return `member wrote agents[${x}].${field}`;
     const b = before.agents[x], a = after.agents[x];
     if (!a) return `member deleted agents[${x}]`;
@@ -101,11 +102,11 @@ export function judgeAR1(before: Policy, after: Policy, au: Author, verifySponso
 /** canonical form for matching: NFC then simple case fold */
 export const canon = (p: string) => p.normalize("NFC").toLowerCase();
 const PROT_BASE = new Set(["agents.md", "claude.md", "gemini.md", "skill.md", ".cursorrules", ".windsurfrules", "copilot-instructions.md", ".mcp.json"]);
-const PROT_DIR = new Set([".obsidian", ".github", ".claude", ".codex", ".cursor", ".vscode"]);
+const PROT_DIR = new Set([CONFIG_DIR, ".github", ".claude", ".codex", ".cursor", ".vscode"]);
 /** true when the canonical path is on the contract list (2.5.2), before agent exceptions */
 export function isProtected(path: string): boolean {
   const parts = canon(path).split("/");
-  if (PROT_BASE.has(parts[parts.length - 1]!)) return true;
+  if (PROT_BASE.has(parts[parts.length - 1])) return true;
   if (parts[0] === ".agents") return true;
   return parts.some((s) => PROT_DIR.has(s));
 }
@@ -258,4 +259,4 @@ export function nfcDisk<D extends { list(p: string): Promise<Array<{ path: strin
     watch: (cb: Parameters<D["watch"]>[0]) => disk.watch((ev) => cb({ ...ev, path: nfc(ev.path), ...(ev.oldPath === undefined ? {} : { oldPath: nfc(ev.oldPath) }) })),
   });
 }
-export { DEFAULT_IGNORES, ignoredByDefault } from "./ignore.js";
+export { CONFIG_DIR, DEFAULT_IGNORES, ignoredByDefault } from "./ignore.js";

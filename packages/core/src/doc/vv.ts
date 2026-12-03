@@ -6,11 +6,11 @@ import type { Frontiers, LoroDoc } from "loro-crdt";
 
 /** The doc's oplog version vector as a Map (peer -> counter end). */
 export function vvOf(doc: LoroDoc): Map<string, number> {
-  return doc.oplogVersion().toJSON() as Map<string, number>;
+  return doc.oplogVersion().toJSON();
 }
 /** The version vector at `fr` as a Map. */
 export function vvAt(doc: LoroDoc, fr: Frontiers): Map<string, number> {
-  return doc.frontiersToVV(fr).toJSON() as Map<string, number>;
+  return doc.frontiersToVV(fr).toJSON();
 }
 /** Run `f` with the doc's oplog VersionVector. */
 export function withVV<T>(doc: LoroDoc, f: (v: ReturnType<LoroDoc["oplogVersion"]>) => T): T {

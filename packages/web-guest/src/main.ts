@@ -1,5 +1,6 @@
 // Web Guest bootstrap (SPEC 9, 5.13). The fragment was taken into closure scope by /boot.js before
 // anything else ran; it never touches localStorage, sessionStorage, cookies or IndexedDB.
+import "./obsidian-dom";   // before any shared UI code runs
 import "./guest.css";
 import "../../plugin/src/shared/presence.css";
 import { startGuest } from "./app";
@@ -20,4 +21,4 @@ function takeFragment(): string {
 }
 
 const fragment = takeFragment();
-startGuest(document.getElementById("app")!, fragment);
+startGuest(activeDocument.getElementById("app")!, fragment);

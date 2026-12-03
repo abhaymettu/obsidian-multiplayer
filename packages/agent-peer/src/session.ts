@@ -1,7 +1,7 @@
 // Layer 2 over one SyncBackend: the honest-client rules every CLI command and MCP tool goes through
 // (mode and pause, AR2 protected paths, READ_FIRST, leases and fences, the governor, writers per doc, hop cap,
 // origin filter). Nothing here touches the disk, the relay or the CRDT directly.
-import { err } from "./errors.js";
+import { codeOf, err } from "./errors.js";
 import type { Mutants } from "./mutants.js";
 import type { BackendEvent, Edit, Entry, HandoffLine, Mode, Path, Policy, SyncBackend, Version, WriteResult } from "./backend/types.js";
 import { AR2_LIST, HANDOFFS, proposalTarget, protectedVerdict } from "./convention/protected.js";
@@ -11,7 +11,8 @@ import { deliver } from "./convention/origin.js";
 import { grepFiles, type GrepResult } from "./grep.js";
 import { decodeText, kindOf } from "./merge/edit.js";
 import { validateRelPath as strictRelPath } from "./ports/path.js";
-import { ignoredByDefault } from "./convention/ignore.js";
+import { CONFIG_DIR, ignoredByDefault } from "./convention/ignore.js";
+import { setTimeout, clearTimeout } from "node:timers";
 
 export const READ_TOOLS = ["share_info", "list_files", "read_file", "search_grep", "get_presence", "set_presence", "watch_events"] as const;
 export const PROPOSE_TOOLS = ["propose_edit", "propose_file", "handoff_signal", "claim_handoff", "renew_claim"] as const;
@@ -31,7 +32,7 @@ export class AgentSession {
   /** AINV-01 (1) at the session layer; the noPathJail mutant skips it so the jail below is the only check left. */
   private rp(p: string, o?: { allowRoot?: boolean }): string {
     const rel = this.mutant.noPathJail ? String(p).replace(/^\/+/, "") : strictRelPath(p, o);
-    if (this.hidden(rel)) throw err("PROTECTED_PATH", `${rel}: app folders and credential files (.obsidian/, .git/, .env*, *.pem, *.key, SSH keys, .npmrc, .netrc and more) never reach agents`);
+    if (this.hidden(rel)) throw err("PROTECTED_PATH", `${rel}: app folders and credential files (${CONFIG_DIR}/, .git/, .env*, *.pem, *.key, SSH keys, .npmrc, .netrc and more) never reach agents`);
     return rel;
   }
   /** launch bar 4: default ignores, hidden from list, grep and watch and refused on read and write */
@@ -238,7 +239,7 @@ export class AgentSession {
   }
   private async requireRead(rel: string, base?: Version) {
     if (base || this.reads.has(rel)) return;
-    const exists = await this.backend.read(rel).then(() => true, (e) => { if (e?.code === "NOT_FOUND") return false; throw e; });
+    const exists = await this.backend.read(rel).then(() => true, (e: unknown) => { if (codeOf(e) === "NOT_FOUND") return false; throw e; });
     if (exists) throw err("READ_FIRST", `read ${rel} before writing it (or pass base_version)`);
   }
 
@@ -288,7 +289,7 @@ export class AgentSession {
   }
   async proposeEdit(p: Path, edit: Edit, base?: Version) {
     const rel = this.rp(p);
-    await this.gate([rel], "write", { proposeOk: true }).catch((e) => { if (e?.code === "PROTECTED_PATH") return null; throw e; });   // proposals on protected files are allowed (a person accepts)
+    await this.gate([rel], "write", { proposeOk: true }).catch((e: unknown) => { if (codeOf(e) === "PROTECTED_PATH") return null; throw e; });   // proposals on protected files are allowed (a person accepts)
     const b = base ?? this.reads.get(rel);
     if (!b) throw err("READ_FIRST", `read ${rel} before proposing an edit (or pass base_version)`);
     return this.backend.propose(rel, { base: b, edit });

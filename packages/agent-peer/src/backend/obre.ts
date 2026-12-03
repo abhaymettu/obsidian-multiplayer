@@ -11,8 +11,9 @@ import { AR2_LIST, HANDOFFS } from "../convention/protected.js";
 import { ledgerState, parseLedger } from "../convention/ledger.js";
 import { steerDiff } from "../convention/steer.js";
 import { applyEdit, decodeText, kindOf, validatesAs } from "../merge/edit.js";
-import type { Author, BackendCaps, BackendEvent, ClaimResult, Cut, Edit, Entry, Identity, Mode, Path, Policy, PresencePeer, SyncBackend, Version, WriteOpts, WriteResult } from "./types.js";
+import type { Author, BackendCaps, BackendEvent, ClaimResult, Cut, Edit, Entry, Identity, Path, Policy, PresencePeer, SyncBackend, Version, WriteOpts, WriteResult } from "./types.js";
 import { globRe } from "./native.js";
+import { setTimeout } from "node:timers";
 
 const te = new TextEncoder();
 export const obreVersion = (f: Frontiers): Version => "f1." + b64u(encodeCanonVV(f.map((x) => [x.peer, x.counter] as [bigint, number])));
@@ -306,7 +307,7 @@ export class ObreSyncBackend implements SyncBackend {
     const rival = lines.filter((l) => l.id === key && l.event === "claimed" && (l.prev_fence ?? null) === prev && l.from !== me);
     if (rival.length) {
       const st = ledgerState(lines, "fence", this.o.mutant).get(key);
-      return { won: false, authority: "sequenced", winner: st?.holder?.from ?? rival[0]!.from, ...(st?.holder ? { fence: BigInt(st.holder.fence) } : {}) };
+      return { won: false, authority: "sequenced", winner: st?.holder?.from ?? rival[0].from, ...(st?.holder ? { fence: BigInt(st.holder.fence) } : {}) };
     }
     const fence = Math.max(0, prev ?? 0, ...lines.map((l) => (typeof l.fence === "number" ? l.fence : 0))) + 1;
     await this.append({ id: key, event: "claimed", from: me, lease_ms: o.leaseMs, fence, prev_fence: prev, ts: ts() });
@@ -389,7 +390,7 @@ export class ObreSyncBackend implements SyncBackend {
       this.o.engine.on("op", (e) => { if (e.type === "op") { chain = chain.then(() => onOp(e.op)).catch(() => undefined); work.push(chain); } }),
       this.o.engine.on("policy", (e) => {
         if (e.type !== "policy" || e.roomIdB64u !== this.o.share.roomIdB64u) return;
-        void this.policy().then((pol) => { const k = `${pol.mode}/${pol.state}`; if (k !== lastPol) { lastPol = k; push({ type: "policy", cursor: `o:${++cursor}`, mode: pol.mode as Mode, state: pol.state }); } });
+        void this.policy().then((pol) => { const k = `${pol.mode}/${pol.state}`; if (k !== lastPol) { lastPol = k; push({ type: "policy", cursor: `o:${++cursor}`, mode: pol.mode, state: pol.state }); } });
       }),
       this.o.engine.on("presence", (e) => {
         if (e.type !== "presence" || e.roomIdB64u !== this.o.share.roomIdB64u) return;

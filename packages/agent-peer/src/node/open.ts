@@ -14,6 +14,7 @@ import { err } from "../errors.js";
 import { keyPath, loadAliasKey, storeKey } from "../keystore.js";
 import type { Mutants } from "../mutants.js";
 import { NodeDiskPort, nodeClock, nodeKeyPort, nodeRandom, nodeStorePort, nodeTransport } from "./ports.js";
+import { setTimeout, clearTimeout } from "node:timers";
 
 export const DEFAULT_RELAY = "https://mp-relay.abhaymettu.com";
 export const wsBase = (url: string) => url.trim().replace(/^http(s?):/, "ws$1:").replace(/\/+$/, "");
@@ -24,7 +25,7 @@ export interface ObreOpen { backend: ObreSyncBackend; engine: Engine; share: Sha
 export async function openObre(o: { alias: string; key: string; home: string; slug: string; relay?: string; dir?: string; mutant?: Mutants; onSocket?: () => void; joinTimeoutMs?: number; onKey?: (k: string) => void }): Promise<ObreOpen> {
   let inv;
   try { inv = parseInvite(o.key); } catch { throw err("KEY_REJECTED", "not an Obsidian Multiplayer key (expected a link with #v1. or an i1. invite)"); }
-  const leaf = decodeCapCert(inv.body.certs[0]!);
+  const leaf = decodeCapCert(inv.body.certs[0]);
   const now = Math.floor(Date.now() / 1000);
   if (leaf.expiresAt !== 0n && Number(leaf.expiresAt) <= now) throw err("KEY_EXPIRED", `key ${o.alias} expired ${new Date(Number(leaf.expiresAt) * 1000).toISOString()}; ask the sponsor for a new one`);
   // engine state is per (alias, folder): a share's saved docs must never meet a different folder, where every file it
@@ -101,7 +102,7 @@ function waitLive(engine: Engine, share: ShareHandle, ms: number, relay: string)
   // bootSync: the first catch-up of this engine instance (firstSync alone resolves at once for an already joined share)
   const boot = (share as unknown as { bootSync?: Promise<void> }).bootSync;
   return new Promise((resolve, reject) => {
-    boot?.then(() => { done(); resolve(); }, (e: unknown) => { done(); reject(e); });
+    boot?.then(() => { done(); resolve(); }, (e: unknown) => { done(); reject(e instanceof Error ? e : new Error(String(e))); });
     let revoked = false;
     const offA = engine.on("alert", (e) => { if (e.type === "alert" && e.alert.roomIdB64u === share.roomIdB64u && e.alert.code === "REVOKED") revoked = true; });
     const offS = engine.on("status", (e) => {

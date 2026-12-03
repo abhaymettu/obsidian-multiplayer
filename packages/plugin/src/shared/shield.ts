@@ -9,18 +9,22 @@ export const BIDI: Record<string, string> = {
 };
 export const BIDI_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 
+/** drop C0 controls and spaces (U+0000 to U+0020) at both ends */
+function trimC0(s: string): string {
+  let a = 0, b = s.length;
+  while (a < b && s.charCodeAt(a) <= 0x20) a++;
+  while (b > a && s.charCodeAt(b - 1) <= 0x20) b--;
+  return s.slice(a, b);
+}
+
 /** `[RLO U+202E]` */
 export function bidiLabel(ch: string): string {
   const cp = ch.codePointAt(0) ?? 0;
   return `[${BIDI[ch] ?? "BIDI"} U+${cp.toString(16).toUpperCase().padStart(4, "0")}]`;
 }
 
-export function bidiPill(doc: Document, ch: string): HTMLElement {
-  const s = doc.createElement("span");
-  s.className = "obmp-bidi";
-  s.textContent = bidiLabel(ch);
-  s.setAttribute("data-cp", (ch.codePointAt(0) ?? 0).toString(16));
-  return s;
+export function bidiPill(ch: string): HTMLElement {
+  return createSpan({ cls: "obmp-bidi", text: bidiLabel(ch), attr: { "data-cp": (ch.codePointAt(0) ?? 0).toString(16) } });
 }
 
 /** Replace every bidi control under `root` with a pill (reading view, Web Guest lists, names). */
@@ -34,13 +38,13 @@ export function pillifyBidi(root: Node): number {
   }
   let count = 0;
   for (const t of hits) {
-    const frag = doc.createDocumentFragment();
+    const frag = createFragment();
     let last = 0;
     BIDI_RE.lastIndex = 0;
     for (const m of t.data.matchAll(BIDI_RE)) {
       const i = m.index ?? 0;
       if (i > last) frag.appendChild(doc.createTextNode(t.data.slice(last, i)));
-      frag.appendChild(bidiPill(doc, m[0]));
+      frag.appendChild(bidiPill(m[0]));
       last = i + m[0].length;
       count++;
     }
@@ -60,7 +64,7 @@ export type UriVerdict = "external" | "internal" | "open-note" | "block";
 /** URI allowlist (AINV-08): http, https, mailto, internal links, obsidian:// open-note only. */
 export function uriVerdict(raw: string): UriVerdict {
   // WHATWG URL parsing drops ASCII tab/newline anywhere and C0 controls and spaces at the ends
-  const href = raw.replace(/[\t\n\r]/g, "").replace(/^[\u0000- ]+|[\u0000- ]+$/g, "");
+  const href = trimC0(raw.replace(/[\t\n\r]/g, ""));
   const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(href);
   if (!m) return href.startsWith("//") ? "block" : "internal";
   const scheme = m[1].toLowerCase();
@@ -166,10 +170,7 @@ export function restoreHeld(el: Element): void {
 
 /** Shield chip: shape (octagon), icon and text, never colour alone. */
 export function shieldChip(doc: Document, onLoad: () => void): HTMLElement {
-  const chip = doc.createElement("span");
-  chip.className = "obmp-shield-chip";
-  chip.setAttribute("role", "group");
-  chip.setAttribute("aria-label", "External media blocked");
+  const chip = createSpan({ cls: "obmp-shield-chip", attr: { role: "group", "aria-label": "External media blocked" } });
   const ns = "http://www.w3.org/2000/svg";
   const svg = doc.createElementNS(ns, "svg");
   svg.setAttribute("viewBox", "0 0 16 16");
@@ -179,14 +180,8 @@ export function shieldChip(doc: Document, onLoad: () => void): HTMLElement {
   oct.setAttribute("d", "M5.2 1.5h5.6l3.7 3.7v5.6l-3.7 3.7H5.2l-3.7-3.7V5.2z M4.6 11.4l6.8-6.8");
   svg.appendChild(oct);
   chip.appendChild(svg);
-  const t = doc.createElement("span");
-  t.className = "obmp-shield-text";
-  t.textContent = "External media blocked";
-  chip.appendChild(t);
-  const b = doc.createElement("button");
-  b.className = "obmp-shield-load";
-  b.type = "button";
-  b.textContent = "Load";
+  chip.appendChild(createSpan({ cls: "obmp-shield-text", text: "External media blocked" }));
+  const b = createEl("button", { cls: "obmp-shield-load", type: "button", text: "Load" });
   b.addEventListener("click", (e) => {
     e.preventDefault();
     e.stopPropagation();

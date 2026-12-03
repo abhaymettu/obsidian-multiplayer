@@ -5,7 +5,7 @@ import type { DocId, Frontiers, TextDelta } from "../ports.js";
 import { OP_PLAIN_MAX } from "../crypto/obre1.js";
 import { cat, hex, unhex, zeros } from "../util/bytes.js";
 import { POLICY_DOC_ID } from "./rules.js";
-import { vvAt, vvOf, withVV } from "./vv.js";
+import { vvOf, withVV } from "./vv.js";
 
 export const INDEX_DOC_ID = zeros(16);
 export const SPLIT_SLICE_BYTES = 512 * 1024;
@@ -190,7 +190,7 @@ export class DocSet {
       // the peer-id collision check of importRemote, deferred to here: no commit to this doc happened while it was cold
       if (peerCheck && this.hooks.mintPeer) {
         const me = String(this.peer);
-        let end = 0; try { end = (decodeImportBlobMeta(u, false).partialEndVersionVector.toJSON() as Map<string, number>).get(me) ?? 0; } catch (e) { trap(e); end = 0; }
+        let end: number; try { end = (decodeImportBlobMeta(u, false).partialEndVersionVector.toJSON() as Map<string, number>).get(me) ?? 0; } catch (e) { trap(e); end = 0; }
         if (end > (vvOf(doc).get(me) ?? 0)) { this.repeer(this.hooks.mintPeer(this.peer)); doc.setPeerId(this.peer); }
       }
       // a non-trap import error (a valid header over broken bytes) drops the update and is reported, as the hot path
@@ -279,7 +279,7 @@ export class DocSet {
       // Worker-to-UI message each) held 2,500 cold docs' updates in the JS heap for seconds after a cold mount (KILL-05)
       const work = [...this.cold].filter(([, c]) => c.pend.length);
       let next = 0;
-      const lane = async () => { while (next < work.length) { const [k, c] = work[next++]!; await one(k, c); } };
+      const lane = async () => { while (next < work.length) { const [k, c] = work[next++]; await one(k, c); } };
       await Promise.all(Array.from({ length: Math.min(SPILL_PARALLEL, work.length) }, lane));
       this.capCache();
     });
@@ -389,7 +389,7 @@ export class DocSet {
     const me = String(this.peer); let end = 0;
     if (this.hooks.mintPeer) for (const u of updates) {
       if (u.own) continue;
-      const m = u.endVV ?? (decodeImportBlobMeta(u.update, false).partialEndVersionVector.toJSON() as Map<string, number>);
+      const m = u.endVV ?? (decodeImportBlobMeta(u.update, false).partialEndVersionVector.toJSON());
       end = Math.max(end, m.get(me) ?? 0);
     }
     const clonedSelf = end > (vvOf(e.doc).get(me) ?? 0);
@@ -486,7 +486,7 @@ export class DocSet {
     const me = String(this.peer);
     let end = 0, mine = false;
     if (!own && this.hooks.mintPeer) {
-      try { const m = endVV ?? (decodeImportBlobMeta(update, false).partialEndVersionVector.toJSON() as Map<string, number>); mine = m.has(me); end = m.get(me) ?? 0; } catch (e) { trap(e); end = 0; }
+      try { const m = endVV ?? decodeImportBlobMeta(update, false).partialEndVersionVector.toJSON(); mine = m.has(me); end = m.get(me) ?? 0; } catch (e) { trap(e); end = 0; }
     }
     const doc = this.get(id);
     const before = vvOf(doc).get(me) ?? 0;

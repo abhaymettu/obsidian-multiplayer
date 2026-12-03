@@ -12,6 +12,7 @@ interface LifecyclePlugin {
 }
 
 export function installLifecycle(plugin: LifecyclePlugin, ctrl: LifecycleController, platform: LifecyclePlatform): void {
+  const doc = window.document;   // the app's own window: mobile has no popouts
   const hidden = () => {
     if (!platform.isMobile) return;
     for (const vb of ctrl.views.values()) vb.binding.flush(true);
@@ -19,10 +20,10 @@ export function installLifecycle(plugin: LifecyclePlugin, ctrl: LifecycleControl
   };
   const visible = () => {
     if (!platform.isMobile) return;
-    if (document.visibilityState === "visible") void ctrl.resume();
+    if (doc.visibilityState === "visible") void ctrl.resume();
   };
-  plugin.registerDomEvent(document, "visibilitychange", () => {
-    if (document.visibilityState === "hidden") hidden();
+  plugin.registerDomEvent(doc, "visibilitychange", () => {
+    if (doc.visibilityState === "hidden") hidden();
     else visible();
   });
   plugin.registerDomEvent(window, "pagehide", hidden);

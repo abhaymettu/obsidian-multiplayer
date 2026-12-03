@@ -92,7 +92,7 @@ export class ChainBook {
   accept(capId: Uint8Array, chain: Uint8Array[]): boolean {
     const k = hex(capId), have = this.m.get(k);
     if (!have) { this.m.set(k, chain.map((c) => c.slice())); return true; }
-    return have.length === chain.length && have.every((c, i) => eq(c, chain[i]!));
+    return have.length === chain.length && have.every((c, i) => eq(c, chain[i]));
   }
   delete(capId: Uint8Array) { this.m.delete(hex(capId)); }
 }
@@ -321,7 +321,7 @@ export const verifyAttest = (pub: Uint8Array, dispute: boolean, roomId: Uint8Arr
 
 // ---------- 5.12 attachments (AES-256-GCM via WebCrypto) ----------
 export const CHUNK = 1048576;
-const subtle = (): SubtleCrypto => globalThis.crypto.subtle;
+const subtle = (): SubtleCrypto => crypto.subtle;
 /** Padme padded length (the Padding Suffices scheme, jedisct1 reference): e = bitlen(L) - 1, s = bitlen(e),
  *  round up to a multiple of 2^(e - s). Overhead stays under 12 percent, leakage is O(log log M) bits. */
 export const padmeLen = (len: number): number => {
@@ -341,7 +341,7 @@ export async function encryptBlob(cek: Uint8Array, roomId: Uint8Array, blobId: U
     const fin = i === n - 1;
     let chunk = pt.slice(i * CHUNK, Math.min(pt.length, (i + 1) * CHUNK));
     if (fin) { const r = chunk.length; const o = new Uint8Array(padmeLen(r + 1)); o.set(chunk); o[r] = 0x80; chunk = o; }
-    const ct = new Uint8Array(await subtle().encrypt({ name: "AES-GCM", iv: chunkNonce(i) as BufferSource, additionalData: chunkAad(roomId, blobId, i, fin) as BufferSource }, key, chunk as BufferSource));
+    const ct = new Uint8Array(await subtle().encrypt({ name: "AES-GCM", iv: chunkNonce(i) as BufferSource, additionalData: chunkAad(roomId, blobId, i, fin) as BufferSource }, key, chunk));
     parts.push(ct);
   }
   const object = cat(...parts);
@@ -362,7 +362,7 @@ export async function decryptBlob(cek: Uint8Array, roomId: Uint8Array, blobId: U
     const len = fin ? object.length - off : CHUNK + 16;
     let pt: Uint8Array;
     try {
-      pt = new Uint8Array(await subtle().decrypt({ name: "AES-GCM", iv: chunkNonce(i) as BufferSource, additionalData: chunkAad(roomId, blobId, i, fin) as BufferSource }, key, object.slice(off, off + len) as BufferSource));
+      pt = new Uint8Array(await subtle().decrypt({ name: "AES-GCM", iv: chunkNonce(i) as BufferSource, additionalData: chunkAad(roomId, blobId, i, fin) as BufferSource }, key, object.slice(off, off + len)));
     } catch { throw new CryptoError("ERR_COMMIT_MISMATCH", "chunk tag"); }
     off += len;
     if (fin) {

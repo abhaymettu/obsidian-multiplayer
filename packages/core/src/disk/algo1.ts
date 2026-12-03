@@ -29,7 +29,7 @@ function anchors(a: string[], b: string[]): Array<[number, number, number, numbe
   for (const [k, ia] of ca) { const ib = cb.get(k); if (ia.length === 1 && ib?.length === 1) pairs.push([ia[0], ib[0]]); }
   pairs.sort((x, y) => x[0] - y[0]);
   // LIS on b index, ties broken toward earliest a (stable patience)
-  const tails: number[] = [], prev: number[] = new Array(pairs.length).fill(-1);
+  const tails: number[] = [], prev: number[] = new Array<number>(pairs.length).fill(-1);
   for (let i = 0; i < pairs.length; i++) {
     let lo = 0, hi = tails.length;
     while (lo < hi) { const m = (lo + hi) >> 1; if (pairs[tails[m]][1] < pairs[i][1]) lo = m + 1; else hi = m; }
@@ -125,7 +125,7 @@ export function diffAlgo1(base: string, disk: string, absorb = ABSORB): Splice[]
     const ta = ra.map(([u, v]) => a.slice(u, v).join("")), tb = rb.map(([u, v]) => b.slice(u, v).join(""));
     if (!ta.some((t) => lb!.has(t)) && !tb.some((t) => la!.has(t))) { scalar(x0, x1, y0, y1); continue; }
     const le = myers(ta, 0, ta.length, tb, 0, tb.length) ?? [{ a0: 0, a1: ta.length, b0: 0, b1: tb.length }];
-    const at = (r: ReadonlyArray<readonly [number, number]>, i: number, end: number) => (i < r.length ? r[i]![0] : end);
+    const at = (r: ReadonlyArray<readonly [number, number]>, i: number, end: number) => (i < r.length ? r[i][0] : end);
     for (const l of le) {
       const s0 = at(ra, l.a0, x1), s1 = at(ra, l.a1, x1), t0 = at(rb, l.b0, y1), t1 = at(rb, l.b1, y1);
       const moved = ta.slice(l.a0, l.a1).some((t) => lb!.has(t)) || tb.slice(l.b0, l.b1).some((t) => la!.has(t));

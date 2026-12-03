@@ -52,7 +52,7 @@ export async function main(argv: string[], io: CliIO, hooks: CliHooks = {}): Pro
   const home = obmpHome(env);
   const args = parseArgs(argv);
   const [cmd, ...rest] = args._;
-  const out = (v: unknown) => io.stdout(redactor.redact((typeof v === "string" ? v : JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? String(x) : x))) + "\n"));
+  const out = (v: unknown) => io.stdout(redactor.redact((typeof v === "string" ? v : JSON.stringify(v, (_k, x: unknown) => (typeof x === "bigint" ? String(x) : x))) + "\n"));
   try {
     // register every stored key and any key file in the environment, so no output path can carry them
     for (const a of listAliases(home)) { try { redactor.registerKey(loadAliasKey(home, a)); } catch { /* mode errors surface when used */ } }
@@ -198,7 +198,7 @@ export async function main(argv: string[], io: CliIO, hooks: CliHooks = {}): Pro
       }
       case "csv-upsert": {
         needTarget(); const { s, rel } = await openSession(target);
-        out(await s.write(rel!, { csvUpsert: { key: String(args.f.key), row: JSON.parse(await content()) } })); await s.close(); return 0;
+        out(await s.write(rel!, { csvUpsert: { key: String(args.f.key), row: JSON.parse(await content()) as Record<string, string> | string[] } })); await s.close(); return 0;
       }
       case "propose": {
         needTarget(); const { s, rel } = await openSession(target);

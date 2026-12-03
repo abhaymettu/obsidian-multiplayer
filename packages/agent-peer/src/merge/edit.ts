@@ -62,7 +62,7 @@ function applyEditRaw(base: string, edit: Edit, ctx: EditCtx): string {
   }
   if ("section" in edit) {
     const { heading, op, body = "" } = edit.section;
-    const lines = base.split(/(?<=\n)/);
+    const lines = base.match(/[^\n]*\n|[^\n]+/g) ?? [""];
     const hits = findHeading(lines, heading);
     if (hits.length === 0) throw err("NOT_FOUND", `heading not found: ${heading}`);
     if (hits.length > 1) throw err("AMBIGUOUS", `heading appears ${hits.length} times: ${heading}`);

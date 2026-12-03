@@ -78,7 +78,7 @@ export class StatusBar {
       const peers = this.ctrl.peerViews(this.room);
       if (peers.length) {
         const wrap = el.createSpan({ cls: "obmp-status-peers" });
-        for (const p of peers.slice(0, 4)) wrap.appendChild(badgeEl(document, p, "obmp-mini"));
+        for (const p of peers.slice(0, 4)) wrap.appendChild(badgeEl(el.doc, p, "obmp-mini"));
         if (peers.length > 4) wrap.createSpan({ cls: "obmp-more", text: `+${peers.length - 4}` });
       }
     }

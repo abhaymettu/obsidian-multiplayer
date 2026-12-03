@@ -1,5 +1,7 @@
 // Node resolve hook for the plugin's node tests: extensionless relative imports (esbuild style) resolve to .ts.
 import { registerHooks } from "node:module";
+// plugin code calls window.setTimeout and the like (Obsidian's popout rule); under Node the global object stands in
+globalThis.window ??= globalThis;
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 registerHooks({

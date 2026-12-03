@@ -2,7 +2,7 @@
 // click opens an inline panel with Accept and Reject. Accept re-authors under this person's peer (core 2.7).
 import { editorInfoField, Notice } from "obsidian";
 import { type Extension, RangeSet, StateEffect, StateField } from "@codemirror/state";
-import { BlockType, Decoration, type DecorationSet, EditorView, GutterMarker, gutter, WidgetType } from "@codemirror/view";
+import { BlockType, Decoration, EditorView, GutterMarker, gutter, WidgetType } from "@codemirror/view";
 import { type PendingProposal, pendingFor } from "./proposals-pending";
 import { firstChangedLine, lineDiff } from "./proposals-diff";
 
@@ -44,7 +44,7 @@ const pField = StateField.define<PState>({
 export function markAt(view: EditorView, pos: number): number {
   const len = view.state.doc.length;
   let b = view.lineBlockAt(pos);
-  const shows = (x: typeof b) => x.height > 0 || x.type === BlockType.Text || (Array.isArray(x.type) && x.type.some((t) => t.type === BlockType.Text));
+  const shows = (x: typeof b) => x.height > 0 || x.type === BlockType.Text || (typeof x.type === "object" && x.type.some((t) => t.type === BlockType.Text));
   while (!shows(b) && b.to < len) b = view.lineBlockAt(b.to + 1);
   return shows(b) ? b.from : view.lineBlockAt(pos).from;
 }
@@ -60,12 +60,11 @@ class ProposalMarker extends GutterMarker {
     return o instanceof ProposalMarker && o.p.pidHex === this.p.pidHex && o.at === this.at;
   }
   override toDOM(view: EditorView): Node {
-    const b = document.createElement("button");
-    b.className = `obmp-proposal-mark obmp-agent-glyph obmp-c${this.p.shape}`;
-    b.setAttribute("aria-label", `Suggestion from ${this.p.name}`);
+    const doc = view.dom.ownerDocument;
+    const b = createEl("button", { cls: `obmp-proposal-mark obmp-agent-glyph obmp-c${this.p.shape}`, attr: { "aria-label": `Suggestion from ${this.p.name}` } });
     b.dataset.pid = this.p.pidHex;
     if (!this.p.pidHex) b.setAttribute("aria-hidden", "true"); // width spacer
-    b.appendChild(shapeSvg(document, this.p.shape, "obmp-shape"));
+    b.appendChild(shapeSvg(doc, this.p.shape, "obmp-shape"));
     b.addEventListener("mousedown", (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -88,12 +87,12 @@ class ReviewWidget extends WidgetType {
     return o instanceof ReviewWidget && o.p.pidHex === this.p.pidHex && o.p.text === this.p.text;
   }
   override toDOM(view: EditorView): HTMLElement {
-    const box = document.createElement("div");
-    box.className = "obmp-review";
+    const doc = view.dom.ownerDocument;
+    const box = createDiv({ cls: "obmp-review" });
     box.dataset.pid = this.p.pidHex;
     const head = box.createDiv({ cls: "obmp-review-head" });
     const g = head.createSpan({ cls: `obmp-agent-glyph obmp-c${this.p.shape}` });
-    g.appendChild(shapeSvg(document, this.p.shape, "obmp-shape"));
+    g.appendChild(shapeSvg(doc, this.p.shape, "obmp-shape"));
     head.createSpan({ cls: "obmp-ai-tag", text: "AI" });
     head.createSpan({ cls: "obmp-review-name", text: spellBidi(this.p.name) });
     if (this.p.text != null) {
@@ -101,7 +100,7 @@ class ReviewWidget extends WidgetType {
       const rows = lineDiff(this.cur, this.p.text);
       let shown = 0;
       for (let k = 0; k < rows.length && shown < 40; k++) {
-        const r = rows[k]!;
+        const r = rows[k];
         const near = rows.slice(Math.max(0, k - 1), k + 2).some((x) => x.op !== " ");
         if (r.op === " " && !near) continue;
         diff.createDiv({ cls: `obmp-diff-line obmp-diff-${r.op === "+" ? "add" : r.op === "-" ? "del" : "ctx"}`, text: `${r.op} ${spellBidi(r.text)}` });
@@ -149,7 +148,7 @@ export function proposalsExtension(ctrl: Controller): { extension: Extension; di
     const path = view.state.field(editorInfoField, false)?.file?.path;
     const list = path ? pendingFor(ctrl, path) : [];
     const cur = view.state.field(pField).list;
-    if (list.length === cur.length && list.every((p, i) => p.pidHex === cur[i]!.pidHex && p.text === cur[i]!.text)) return;
+    if (list.length === cur.length && list.every((p, i) => p.pidHex === cur[i].pidHex && p.text === cur[i].text)) return;
     view.dispatch({ effects: setPending.of(list) });
   };
   const views = new Set<EditorView>();
@@ -192,7 +191,7 @@ export function proposalsExtension(ctrl: Controller): { extension: Extension; di
   const review = EditorView.decorations.compute([pField, "doc"], (state) => {
     const st = state.field(pField);
     const p = st.list.find((x) => x.pidHex === st.open);
-    if (!p) return Decoration.none as DecorationSet;
+    if (!p) return Decoration.none;
     const cur = state.doc.toString();
     const path = state.field(editorInfoField, false)?.file?.path ?? "";
     const at = st.at ?? state.doc.line(Math.min(state.doc.lines, firstChangedLine(cur, p.text))).from;

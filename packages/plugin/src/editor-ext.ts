@@ -23,7 +23,7 @@ export function multiplayerEditorExtension(ctrl: Controller): Extension {
         if (path === this.path && !force) return;
         this.path = path;
         // never dispatch inside an update (y-codemirror.next#39): defer to a task
-        setTimeout(() => {
+        window.setTimeout(() => {
           if (this.path === path) void ctrl.onViewFile(this.view, path, compartment);
         }, 0);
       }

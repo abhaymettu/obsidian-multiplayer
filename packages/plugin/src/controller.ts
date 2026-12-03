@@ -11,7 +11,7 @@ import { type PeerView, settleAgentShapes, trustPresence, vaultPathFor } from ".
 import { parseInvite } from "./shared/invite";
 import { wsBase } from "./shared/net";
 import { browserClock, cryptoRandom, idbStorePort, obsidianKeyPort, obsidianTransport, vaultDiskPort } from "./ports";
-import { guessVolume, probeVolume, type ProbeAdapter } from "./volume-probe";
+import { guessVolume, probeVolume } from "./volume-probe";
 import { BacklinkRewriter } from "./backlinks";
 import { syncCovers, syncScope, type SyncPlugin } from "./sync-detect";
 
@@ -53,7 +53,7 @@ export class Controller {
       this.store = idbStorePort(`obmp-${this.vaultId()}`);
       const s = this.host.settings;
       const tag = [...crypto.getRandomValues(new Uint8Array(4))].map((b) => b.toString(16).padStart(2, "0")).join("");
-      const volume = (await probeVolume(this.app.vault.adapter as unknown as ProbeAdapter, this.app.vault.configDir, tag)) ?? guessVolume(Platform);
+      const volume = (await probeVolume(this.app.vault.adapter, this.app.vault.configDir, tag)) ?? guessVolume(Platform);
       const e = createEngine({
         disk: vaultDiskPort(this.app, this.backlinks, (path) => [...this.views.values()].some((v) => v.vaultPath === path), () => [...this.host.settings.shares.map((r) => r.root_path), ...this.mounting], volume),
         transport: obsidianTransport(), keys: obsidianKeyPort(this.app), store: this.store, clock: browserClock, random: cryptoRandom,
@@ -150,7 +150,7 @@ export class Controller {
   shieldForPath(vaultPath: string): boolean { const rec = this.recordFor(vaultPath); return rec ? this.shieldOn(rec.room_id_b64u) : false; }
 
   recordFor(vaultPath: string): ShareRecord | null { return this.host.settings.shares.find((r) => vaultPath === r.root_path || vaultPath.startsWith(r.root_path + "/")) ?? null; }
-  handle(room: string): ShareHandle | undefined { return this.engine?.shares().find((h) => h.roomIdB64u === room) as ShareHandle | undefined; }
+  handle(room: string): ShareHandle | undefined { return this.engine?.shares().find((h) => h.roomIdB64u === room); }
   relPath(rec: ShareRecord, vaultPath: string): string { return vaultPath === rec.root_path ? vaultPath.split("/").pop() ?? vaultPath : vaultPath.slice(rec.root_path.length + 1); }
   roomState(room: string): ShareState { return this.status.get(room)?.state ?? this.handle(room)?.state ?? "catching-up"; }
 
@@ -198,8 +198,8 @@ export class Controller {
   private heldNotice = new Map<string, Notice>();
   showHeldNotice(room: string): void {
     if (this.heldNotice.has(room)) return;
-    const frag = document.createDocumentFragment();
-    frag.createEl("div", { text: "Files deleted here. Not shared yet.", cls: "obmp-notice-text" });
+    const frag = createFragment();
+    frag.createDiv({ text: "Files deleted here. Not shared yet.", cls: "obmp-notice-text" });
     const share = frag.createEl("button", { text: "Share delete", cls: "obmp-notice-btn" });
     const undo = frag.createEl("button", { text: "Undo", cls: "mod-cta obmp-notice-btn" });
     const n = new Notice(frag, 0);
@@ -215,9 +215,8 @@ export class Controller {
     const rec = this.host.settings.shares.find((r) => r.room_id_b64u === room);
     if (!fromAlert && !(rec && this.syncCovers(rec.root_path))) return;
     this.syncNoticeShown.add(room);
-    const frag = document.createDocumentFragment();
-    const p = frag.createEl("div", { text: "Obsidian Sync also syncs this folder. Exclude it in Sync settings for the cleanest result." });
-    p.addClass("obmp-notice-text");
+    const frag = createFragment();
+    frag.createDiv({ text: "Obsidian Sync also syncs this folder. Exclude it in Sync settings for the cleanest result.", cls: "obmp-notice-text" });
     const btn = frag.createEl("button", { text: "Open Sync settings", cls: "mod-cta obmp-notice-btn" });
     const n = new Notice(frag, 0);
     btn.addEventListener("click", () => { n.hide(); const setting = (this.app as unknown as { setting?: { open(): void; openTabById(id: string): void } }).setting; setting?.open(); setting?.openTabById("sync"); });
@@ -247,9 +246,9 @@ export class Controller {
     const rec = this.recordFor(vaultPath);
     if (!rec) return;
     const e = await this.ensureEngine();
-    const h = this.handle(rec.room_id_b64u) ?? (e.shares().find((x) => x.roomIdB64u === rec.room_id_b64u) as ShareHandle | undefined);
+    const h = this.handle(rec.room_id_b64u) ?? e.shares().find((x) => x.roomIdB64u === rec.room_id_b64u);
     if (!h || !view.dom.isConnected || this.views.get(view)) return;
-    const binding = new RemoteBinding({ docId: new Uint8Array(16), livePreview: (state) => state.field(editorLivePreviewField, false) ?? false, dark: () => document.body.classList.contains("theme-dark") });
+    const binding = new RemoteBinding({ docId: new Uint8Array(16), livePreview: (state) => state.field(editorLivePreviewField, false) ?? false, dark: () => activeDocument.body.classList.contains("theme-dark") });
     const vb = { binding, vaultPath, room: rec.room_id_b64u, compartment };
     this.views.set(view, vb);
     view.dispatch({ effects: compartment.reconfigure(bindingExtensions(binding)) });
@@ -301,7 +300,7 @@ export class Controller {
     const cap = vb.binding.following, p = vb.binding.peers.find((x) => x.capIdB64u === cap), v = vb.binding.view;
     if (!p || p.head == null || !v) return;
     const pos = Math.min(v.state.doc.length, vb.binding.toEditor(p.head));
-    requestAnimationFrame(() => v.dispatch({ effects: EditorView.scrollIntoView(pos, { y: "center" }) }));
+    window.requestAnimationFrame(() => v.dispatch({ effects: EditorView.scrollIntoView(pos, { y: "center" }) }));
   }
 
   async suspend(o?: { drainMs?: number }): Promise<void> { await this.engine?.suspend(o); }

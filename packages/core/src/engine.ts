@@ -5,9 +5,9 @@ import type {
 } from "./ports.js";
 import * as W from "./wire/index.js";
 import * as C from "./crypto/index.js";
-import { RoomClient, type Applied, type CapInfo, type Me } from "./sync/room.js";
+import { RoomClient, type Applied, type Me } from "./sync/room.js";
 import { DocSet, HYDRATION_CAP, INDEX_DOC_ID, applyDeltas, diffToDeltas, fromFrontiers, toFrontiers } from "./doc/docs.js";
-import { A, b64u, cat, eq, hex, unb64u, unhex, utf8, u32, u64 } from "./util/bytes.js";
+import { A, b64u, cat, eq, hex, segUnsafe, unb64u, unhex, utf8, u32, u64 } from "./util/bytes.js";
 import { DiskPeer, CANARY_RE, type BlobRef, type DiskHost } from "./disk/peer.js";
 import type { Fr } from "./disk/repair.js";
 import { merge3 } from "./disk/merge3.js";
@@ -21,10 +21,9 @@ import { rollbackDoc } from "./doc/rollback.js";
 import { HANDOFFS_PATH, POLICY_DOC_ID, SLUG_RE, effective, isProtected, indexEffects, jailDisk, nfcDisk, judgeAR1, judgeAR2, judgeAR4, policyOf, treeNodes, validateRelPath, type Effect, type Policy } from "./doc/rules.js";
 import { Cursor, LoroMap, setGlobalMemoryBudget, type LoroDoc, type LoroTreeNode, type TreeID } from "loro-crdt";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { vvAt, vvOf } from "./doc/vv.js";
+import { vvOf } from "./doc/vv.js";
 import { TreeMirror } from "./doc/tree-mirror.js";
 const TE = new TextEncoder();
-const SEG_UNSAFE = /[\/\\\u0000-\u001f\u007f]/;
 const PERSIST_MS = 1000, PERSIST_MAX_MS = 5000, PERSIST_COST_FACTOR = 20;
 type TreeNode = LoroTreeNode;
 type JNode = { id: string; meta: Record<string, unknown>; children?: JNode[] };
@@ -40,7 +39,13 @@ const encRep = (_k: string, v: unknown) => (v instanceof Uint8Array ? { $b: b64u
 const enc = (x: unknown) => A(JSON.stringify(x, encRep));
 /** A doc_id (or blob_id) written by a peer: 16 bytes of strict base64url, else null (design-gate plain 14). */
 const docIdOf = (s: unknown): Uint8Array | null => { if (typeof s !== "string" || s.length !== 22) return null; try { const b = unb64u(s); return b.length === 16 ? b : null; } catch { return null; } };
-const dec = <T>(b: Uint8Array): T => JSON.parse(utf8(b), (_k, v) => (v && typeof v === "object" && "$b" in v ? unb64u(v.$b) : v && typeof v === "object" && "$n" in v ? BigInt(v.$n) : v)) as T;
+const decRev = (_k: string, v: unknown): unknown => {
+  if (!v || typeof v !== "object") return v;
+  if ("$b" in v) { if (typeof v.$b !== "string") throw new Error("dec: bad $b"); return unb64u(v.$b); }
+  if ("$n" in v) { if (typeof v.$n !== "string") throw new Error("dec: bad $n"); return BigInt(v.$n); }
+  return v;
+};
+const dec = <T>(b: Uint8Array): T => JSON.parse(utf8(b), decRev) as T;
 const basename = (p: string) => p.slice(p.lastIndexOf("/") + 1);
 const MIME: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", pdf: "application/pdf", mp3: "audio/mpeg", mp4: "video/mp4", zip: "application/zip" };
 const mimeOf = (rel: string) => MIME[rel.slice(rel.lastIndexOf(".") + 1).toLowerCase()] ?? "application/octet-stream";
@@ -281,9 +286,9 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     }
     /** scratch-import reading of remote entries for one hot doc, in sequence order, before they commit */
     scratch(list: Applied[]) {
-      const doc = this.docs.get(list[0]!.docId);
+      const doc = this.docs.get(list[0].docId);
       scratchJudge(doc, list.map((a) => a.update), (i, sc) => {
-        const a = list[i]!, have = vvOf(doc);
+        const a = list[i], have = vvOf(doc);
         const headHad = sc.spans.length > 0 && sc.spans.every((sp) => (have.get(String(sp.peer)) ?? 0) >= sp.to);
         x.onScratch!({ roomIdB64u: this.roomIdB64u, docIdHex: hex(a.docId), capIdB64u: a.capId ? b64u(a.capId) : undefined, scratch: sc, headHad });
         return true;
@@ -317,7 +322,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       // splits the runs and is judged and imported alone, in sequence order
       let run: Applied[] = [];
       for (let i = 0; i < buf.length; i++) {
-        const a = buf[i]!;
+        const a = buf[i];
         if (!this.isBarrier(a) && a.kind === 1 && !a.checkpoint && this.docs.isHot(a.docId)) { run.push(a); continue; }
         if (run.length) { this.importRun(run); run = []; }
         if (this.needsDoc(a)) {
@@ -361,14 +366,14 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         // PB (2.5.1) for ordinary authors: spans on peers not bound to the author must be verified derived peers
         let list = all;
         // a run of one names its op for the watchdog; a longer run is a "batch" (the respawn replays one by one)
-        const one = all.length === 1 ? all[0]! : null, joh = one ? one.opHash ?? "" : "batch", jcap = one?.capId ? b64u(one.capId) : undefined;
+        const one = all.length === 1 ? all[0] : null, joh = one ? one.opHash ?? "" : "batch", jcap = one?.capId ? b64u(one.capId) : undefined;
         // one watched window (4.3 item 5, design-gate C14): the PB judge, the scratch read and the import of the run
         let ok = false, single: Applied | null = null;
         try {
           this.watched(joh, jcap, () => {
             if (all.some((a) => a.author && this.foreignSpans(a).length)) {
               const doc = this.docs.get(id);
-              const keep = this.shadows.judgeMany(hex(id), doc, all.map((a) => a.update), (i, sc, fork) => { const a = all[i]!; const f = a.author ? this.foreignSpans(a) : []; const bad = f.length ? this.verifyDerived(a.docId, sc, f, fork) : null; if (bad) this.rejectEntry(a, { code: "ERR_PEER_UNBOUND", rule: "PB", detail: bad }); return !bad; });
+              const keep = this.shadows.judgeMany(hex(id), doc, all.map((a) => a.update), (i, sc, fork) => { const a = all[i]; const f = a.author ? this.foreignSpans(a) : []; const bad = f.length ? this.verifyDerived(a.docId, sc, f, fork) : null; if (bad) this.rejectEntry(a, { code: "ERR_PEER_UNBOUND", rule: "PB", detail: bad }); return !bad; });
               list = all.filter((_a, i) => keep[i]);
               if (!list.length) return;
             }
@@ -378,7 +383,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
               try { this.docs.importRemoteBatch(id, list.map((a) => ({ update: a.update, own: a.replay === true, endVV: a.endVV, meta: a.meta }))); ok = true; for (const a of list) this.accepted(a); }
               catch (err) { if (err instanceof WebAssembly.RuntimeError) throw err; }
             } else {
-              const a = list[0]!; single = a; ok = true;
+              const a = list[0]; single = a; ok = true;
               this.docs.importRemote(a.docId, a.update, a.replay === true, a.opHash ?? "", a.endVV, a.meta); this.accepted(a);
             }
           });
@@ -404,7 +409,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       }
     }
     // ---------- import rules (UNIFIED-SPEC 2.4 to 2.6) ----------
-    isAgentAuthor(a: Applied): boolean { return !!a.author && C.isAgent(a.author.certs[0]!); }
+    isAgentAuthor(a: Applied): boolean { return !!a.author && C.isAgent(a.author.certs[0]); }
     isBarrier(a: Applied): boolean { return this.isAgentAuthor(a) || eq(a.docId, POLICY_DOC_ID) || a.kind !== 1; }
     pol(): Policy { return policyOf(this.docs.get(POLICY_DOC_ID)); }
     /** paths the index gives a doc, from one doc -> paths map rebuilt only when the index frontiers move (a catch-up
@@ -432,7 +437,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       const fp = new Set(foreign.map((f) => f.peer));
       for (const ch of sc.changes) {
         if (!fp.has(ch.peer)) continue;
-        let m: Record<string, unknown> | null = null; try { m = ch.message ? JSON.parse(ch.message) as Record<string, unknown> : null; } catch { m = null; }
+        let m: Record<string, unknown> | null; try { m = ch.message ? JSON.parse(ch.message) as Record<string, unknown> : null; } catch { m = null; }
         let want: bigint | null = null;
         try {
           if (m?.kind === "disk" && typeof m.b3 === "string" && m.b3.length === 64) {
@@ -459,7 +464,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       const hits = (at: LoroDoc) => paths.some((p) => hex(C.blake3(A(projectText(at, p)))) === b3);
       // the usual case: the change is the judge shadow's only head, so the shadow is the projection point (no fork)
       const head = fork.frontiers();
-      if (head.length === 1 && head[0]!.peer === end.peer && head[0]!.counter === end.counter) return hits(fork);
+      if (head.length === 1 && head[0].peer === end.peer && head[0].counter === end.counter) return hits(fork);
       return withFork(fork, [end], hits);
     }
     private verifySponsored(au: NonNullable<Applied["author"]>) {
@@ -474,11 +479,11 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     judgeEntry(a: Applied): Verdict | null {
       const au = a.author; if (!au || a.checkpoint) return null;
       const mut = x.mutant ?? {};
-      const agent = C.isAgent(au.certs[0]!);
+      const agent = C.isAgent(au.certs[0]);
       let eff: ReturnType<typeof effective> = null;
       if (agent && !mut.noModeRule) {
         eff = effective(this.pol(), hex(au.capId), mut);
-        if (!eff || !(eff.rec.cert instanceof Uint8Array) || !eq(eff.rec.cert, au.chain[0]!)) return { code: "ERR_AGENT_MODE", rule: "AR4", detail: "agent cap not registered in the policy doc" };
+        if (!eff || !(eff.rec.cert instanceof Uint8Array) || !eq(eff.rec.cert, au.chain[0])) return { code: "ERR_AGENT_MODE", rule: "AR4", detail: "agent cap not registered in the policy doc" };
         if (eff.state !== "live") return { code: "ERR_AGENT_MODE", rule: "AR4", detail: `agent is ${eff.state}` };
         if (eff.mode === "read") return { code: "ERR_AGENT_MODE", rule: "AR4", detail: "agent mode is read" };
       } else if (agent) eff = effective(this.pol(), hex(au.capId));
@@ -486,7 +491,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       const pol = eq(a.docId, POLICY_DOC_ID);
       if (pol && agent) return { code: "ERR_UNAUTHORIZED_WRITER", rule: "AR1", detail: "agents never write the policy doc" };
       const foreign = this.foreignSpans(a);
-      if (foreign.length && agent) return { code: "ERR_PEER_UNBOUND", rule: "PB", detail: `peer ${foreign[0]!.peer} is not bound to the author (agents never use derived peers)` };
+      if (foreign.length && agent) return { code: "ERR_PEER_UNBOUND", rule: "PB", detail: `peer ${foreign[0].peer} is not bound to the author (agents never use derived peers)` };
       if (!pol && !agent && !foreign.length) return null;
       const slug = eff?.rec.slug;
       const ruleCheck = (effects: Effect[]): Verdict | null => {
@@ -509,7 +514,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       this.shadows.judge(hex(a.docId), before, a.update, (_i, sc, fork) => {
         if (foreign.length) { const bad = this.verifyDerived(a.docId, sc, foreign, fork); if (bad) { v = { code: "ERR_PEER_UNBOUND", rule: "PB", detail: bad }; return true; } }
         if (pol) {
-          const r = judgeAR1(policyOf(before), policyOf(fork), { capId: au.capId, role: au.role, agent, pub: au.pub, leaf: au.chain[0]! }, this.verifySponsored(au));
+          const r = judgeAR1(policyOf(before), policyOf(fork), { capId: au.capId, role: au.role, agent, pub: au.pub, leaf: au.chain[0] }, this.verifySponsored(au));
           if (r) v = { code: "ERR_UNAUTHORIZED_WRITER", rule: "AR1", detail: r };
           return true;
         }
@@ -555,15 +560,15 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     }
     /** own acknowledged entries pass the author-level rules before they count in confirmed_vv (E-A9 B14) */
     ownAgent: { chain: Uint8Array; agent: boolean } | null = null;
-    ownAgentFlag(): boolean { const c0 = this.rec.chain[0]!; if (this.ownAgent?.chain !== c0) this.ownAgent = { chain: c0, agent: C.isAgent(W.decodeCapCert(c0)) }; return this.ownAgent.agent; }
+    ownAgentFlag(): boolean { const c0 = this.rec.chain[0]; if (this.ownAgent?.chain !== c0) this.ownAgent = { chain: c0, agent: C.isAgent(W.decodeCapCert(c0)) }; return this.ownAgent.agent; }
     judgeOwn(_docId: DocId, _kind: number, body?: Uint8Array, seq?: bigint, spans?: Array<{ peer: bigint; from: number; to: number }>): boolean {
-      const c0 = this.rec.chain[0]!;
+      const c0 = this.rec.chain[0];
       if (this.ownAgent?.chain !== c0) this.ownAgent = { chain: c0, agent: C.isAgent(W.decodeCapCert(c0)) };
       this.turn(_docId, hex(this.rec.capId), this.ownAgent.agent);
       if (body && seq !== undefined) this.ledgerOwn(_docId, body, seq, spans);
       if (!this.ownAgent.agent || x.mutant?.noModeRule) return true;
       const eff = effective(this.pol(), hex(this.rec.capId));
-      let ok = !!eff && eff.rec.cert instanceof Uint8Array && eq(eff.rec.cert, this.rec.chain[0]!) && eff.state === "live" && eff.mode !== "read";
+      let ok = !!eff && eff.rec.cert instanceof Uint8Array && eq(eff.rec.cert, this.rec.chain[0]) && eff.state === "live" && eff.mode !== "read";
       // C15: the path rules receivers apply to a file entry (AR1 policy doc, AR2 protected paths, AR4 propose mode)
       let why = "own entry outside the agent's effective mode or state";
       if (ok && eff && _kind === 1 && !eq(_docId, INDEX_DOC_ID)) {
@@ -629,7 +634,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       }
     }
     /** this device's leaf cert expiry (unix s; 0: none): a sponsor's agent keys expire no later (2.1) */
-    ownCertExpiry(): number { return Number(W.decodeCapCert(this.rec.chain[0]!).expiresAt); }
+    ownCertExpiry(): number { return Number(W.decodeCapCert(this.rec.chain[0]).expiresAt); }
     ownCapIdB64u(): string { return b64u(this.rec.capId); }
     /** own acknowledged kind-1 entries go into the attribution ledger like everyone else's */
     private ledgerOwn(docId: DocId, body: Uint8Array, seq: bigint, given?: Array<{ peer: bigint; from: number; to: number }>) {
@@ -652,7 +657,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     private capIsAgent(capHex: string): boolean {
       if (this.pol().agents[capHex]) return true;
       if (capHex === hex(this.rec.capId)) return this.ownAgentFlag();
-      const c = this.room.caps.get(capHex); return !!c && C.isAgent(c.certs[0]!);
+      const c = this.room.caps.get(capHex); return !!c && C.isAgent(c.certs[0]);
     }
     // ---------- trim epoch: rejoin as a disk peer (SPEC 4.6, 02 1.6) ----------
     syncedFr = new Map<string, ReturnType<LoroDoc["frontiers"]>>();
@@ -661,10 +666,10 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     /** kind = 2 proposal blobs (proposal_id(16) || loro update) by doc hex then proposal hex: stored, never imported
      *  into a replicated LoroMap (SPEC 4.2, 02 2.12); kept in StorePort "proposals" so a restart keeps them */
     propStore = new Map<string, Map<string, Uint8Array>>();
-    proposalsFor(docId: Uint8Array): Map<string, Uint8Array> { return this.propStore.get(hex(docId)) ?? new Map(); }
+    proposalsFor(docId: Uint8Array): Map<string, Uint8Array> { return this.propStore.get(hex(docId)) ?? new Map<string, Uint8Array>(); }
     private keepProposal(docId: Uint8Array, blob: Uint8Array, from?: Uint8Array) {
       if (blob.length < 17) return;
-      const d = hex(docId), pid = hex(blob.subarray(0, 16)); let m = this.propStore.get(d); if (!m) this.propStore.set(d, (m = new Map()));
+      const d = hex(docId), pid = hex(blob.subarray(0, 16)); let m = this.propStore.get(d); if (!m) this.propStore.set(d, (m = new Map<string, Uint8Array>()));
       if (from) this.proposalFrom.set(pid, b64u(from));
       if (m.has(pid)) return; m.set(pid, blob);
       this.adopt(docId, blob);
@@ -673,7 +678,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     }
     async loadProposals() {
       const b = await o.store.get("proposals", this.roomIdB64u).catch(() => null); if (!b) return;
-      try { for (const [d, blob] of dec<Array<[string, Uint8Array]>>(b)) { let m = this.propStore.get(d); if (!m) this.propStore.set(d, (m = new Map())); m.set(hex(blob.subarray(0, 16)), blob); } } catch { /* unreadable: start empty */ }
+      try { for (const [d, blob] of dec<Array<[string, Uint8Array]>>(b)) { let m = this.propStore.get(d); if (!m) this.propStore.set(d, (m = new Map<string, Uint8Array>())); m.set(hex(blob.subarray(0, 16)), blob); } } catch { /* unreadable: start empty */ }
     }
     rejoinPending: Array<{ rel: string; base: string | null; ours: string; oursBytes: Uint8Array }> | null = null;
     rejoining = false;
@@ -728,17 +733,17 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     fallbackT: unknown = null;
     stampSlot = new Map<string, number>();
     diskHost(disk: NonNullable<EngineOptions["disk"]>): DiskHost {
-      const self = this;
+      const sh = () => this;   // the getters below read the live share
       return {
         // AINV-01 (1): every port call stays under the share root (the noPathJail null arm drops the whole jail)
-        disk: ((d: typeof disk) => (disk.normInsensitive ?? disk.caseInsensitive) && !x.mutant?.byteExactPaths ? nfcDisk(d, () => self.rec.rootPath) : d)(x.mutant?.noPathJail ? disk : jailDisk(disk, () => self.rec.rootPath)), mutant: x.mutant?.noPathJail || x.mutant?.noInboundWipeGuard ? { noPathJail: x.mutant.noPathJail, noInboundWipeGuard: x.mutant.noInboundWipeGuard } : undefined,
+        disk: ((d: typeof disk) => (disk.normInsensitive ?? disk.caseInsensitive) && !x.mutant?.byteExactPaths ? nfcDisk(d, () => this.rec.rootPath) : d)(x.mutant?.noPathJail ? disk : jailDisk(disk, () => this.rec.rootPath)), mutant: x.mutant?.noPathJail || x.mutant?.noInboundWipeGuard ? { noPathJail: x.mutant.noPathJail, noInboundWipeGuard: x.mutant.noInboundWipeGuard } : undefined,
         clock: o.clock, store: o.store, room: this.roomIdB64u, deviceName: o.deviceName,
-        get kind() { return self.rec.kind; }, get rootPath() { return self.rec.rootPath; },
+        get kind() { return sh().rec.kind; }, get rootPath() { return sh().rec.rootPath; },
         doc: (id) => this.docs.get(id),
         ensure: (id) => this.docs.ensure(id),
         pin: (id) => this.docs.pin(id), unpin: (id) => this.docs.unpin(id),
         isEmpty: (id) => this.docs.isEmpty(id),
-        get slots() { return Number.isFinite(self.docs.cap) ? Math.max(1, self.docs.cap - 1) : Infinity; },
+        get slots() { return Number.isFinite(sh().docs.cap) ? Math.max(1, sh().docs.cap - 1) : Infinity; },
         resolve: (rel, create) => {
           if (this.rec.kind === "note") return rel === basename(this.rec.rootPath) && this.rec.noteDocId ? this.rec.noteDocId : null;
           if (create && this.role < 3) return null;
@@ -762,8 +767,8 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         uploadBlob: (id, rel, bytes) => this.uploadBlob(id, rel, bytes),
         downloadBlob: (ref, unverified) => this.downloadBlob(ref, unverified),
         alert: (code, detail, path) => emit({ type: "alert", alert: { code, roomIdB64u: this.roomIdB64u, detail, path } }),
-        get stablePeer() { return self.docs.peer; },
-        get agentCap() { return self.ownAgentFlag(); },
+        get stablePeer() { return sh().docs.peer; },
+        get agentCap() { return sh().ownAgentFlag(); },
         forkPeer: (fork, head) => this.forkPeer(fork, head),
       };
     }
@@ -828,7 +833,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
           // name; the name comes from the sharer, so only one plain .md, .canvas or .base segment is taken
           if (!/\.(md|canvas|base)$/i.test(this.rec.rootPath)) {
             const nm = root.data.get("name");
-            const safe = typeof nm === "string" && /^.+\.(md|canvas|base)$/i.test(nm) && !/[\/\\\u0000-\u001f\u007f]/.test(nm) ? nm : "Shared note.md";
+            const safe = typeof nm === "string" && /^.+\.(md|canvas|base)$/i.test(nm) && !segUnsafe(nm) ? nm : "Shared note.md";
             this.rec.rootPath = `${this.rec.rootPath.replace(/\/+$/, "")}/${safe}`;
           }
           void saveRec(this.rec);
@@ -924,7 +929,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       // escaped, "." and ".." become %2E runs, an empty name is not projected (a remote WRITE peer chooses names)
       const pct = (ch: string) => [...TE.encode(ch)].map((b) => "%" + b.toString(16).toUpperCase().padStart(2, "0")).join("");
       const esc0 = (name: string) => {
-        const e = [...name].map((ch) => (SEG_UNSAFE.test(ch) || ill?.test(ch) ? pct(ch) : ch)).join("");
+        const e = [...name].map((ch) => (segUnsafe(ch) || ill?.test(ch) ? pct(ch) : ch)).join("");
         if (x.mutant?.noPathJail) return name;
         return e === "." || e === ".." ? e.replace(/\./g, "%2E") : e;
       };
@@ -1128,8 +1133,8 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     }
     /** the doc's newest change was written on a peer bound to an agent cap (peer high bits = tag32(cap_id)) */
     private lastByAgent(id: DocId): boolean {
-      let fr: Array<{ peer: string }>; try { fr = this.docs.get(id).frontiers() as Array<{ peer: string }>; } catch { return false; }
-      for (const f of fr) for (const c of this.room.caps.values()) if (C.isAgent(c.certs[0]!) && C.peerBoundTo(BigInt(f.peer), c.capId)) return true;
+      let fr: Array<{ peer: string }>; try { fr = this.docs.get(id).frontiers(); } catch { return false; }
+      for (const f of fr) for (const c of this.room.caps.values()) if (C.isAgent(c.certs[0]) && C.peerBoundTo(BigInt(f.peer), c.capId)) return true;
       return false;
     }
     get state(): ShareHandle["state"] { return this.room.state; }
@@ -1165,7 +1170,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       // the checkpoint is not in: no point past covers_seq is covered, and none before it is the head's (design-gate U9)
       if (this.room.checkpointPending) return null;
       if (!this.replayBuf.length) return { seq: this.room.head.seq, hash: this.room.head.hash };
-      let first = this.replayBuf[0]!.seq;
+      let first = this.replayBuf[0].seq;
       for (const a of this.replayBuf) if (a.seq < first) first = a.seq;
       const seq = first - 1n, hash = this.room.chainAt.get(seq);
       return hash ? { seq, hash } : null;
@@ -1307,7 +1312,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       if (role !== 1 && role !== 3) throw new Error("agent keys are minted at role 1 or 3 (2.6)");
       const pol = this.pol();
       if (Object.values(pol.agents).some((a) => a.slug === q.slug)) throw new Error(`slug ${q.slug} already registered`);
-      const own = W.decodeCapCert(this.rec.chain[0]!);
+      const own = W.decodeCapCert(this.rec.chain[0]);
       // 2.5.1: the minting device re-rolls a key whose tag32 collides with a cap the room knows
       let linkSeed = rnd(o, 32), lk = C.linkKeys(linkSeed);
       for (let i = 0; i < 16 && this.tagTaken(C.tag32(this.role === 4 ? (this.nextAdminCap ??= rnd(o, 16)) : C.sponsoredCapId(this.rec.capId, lk.pub))); i++) {
@@ -1328,13 +1333,13 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         if (own.expiresAt !== 0n && exp > own.expiresAt) exp = own.expiresAt;
         capId = C.sponsoredCapId(this.rec.capId, lk.pub);
         const leaf = C.signCert(this.rec.seed, { roomId: this.rec.roomId, capId, subjectPub: lk.pub, subjectKxPub: lk.kxPub, role, minEpoch: Math.max(this.room.curEpoch, own.minEpoch), expiresAt: exp, flags: 3, issuerPub: own.subjectPub });
-        certs = [leaf, this.rec.chain[0]!];
+        certs = [leaf, this.rec.chain[0]];
       }
       await this.keepMinted(capId, lk.kxPub, exp);
       // registration (2.6): agents[X] committed and acknowledged before the key is shown
       const pdoc = this.docs.get(POLICY_DOC_ID);
       const m = pdoc.getMap("agents").setContainer(hex(capId), new LoroMap());
-      m.set("cert", certs[0]!); m.set("sponsor_cap", hex(this.rec.capId)); m.set("name", q.name.slice(0, 64)); m.set("slug", q.slug);
+      m.set("cert", certs[0]); m.set("sponsor_cap", hex(this.rec.capId)); m.set("name", q.name.slice(0, 64)); m.set("slug", q.slug);
       m.set("created_at", Math.floor(o.clock.now() / 1000)); m.set("expires_at", Number(exp));
       const sp = m.setContainer("sponsor", new LoroMap()); sp.set("mode", q.mode ?? "editor"); sp.set("state", "live");
       pdoc.commit({ message: JSON.stringify({ kind: "register" }) });
@@ -1364,7 +1369,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       for (const [k, a] of Object.entries(p.agents)) {
         const eff = effective(p, k); if (!eff) continue;
         agents.push({ capIdB64u: b64u(unhex(k)), name: String(a.name ?? ""), slug: String(a.slug ?? ""), sponsorCapB64u: typeof a.sponsor_cap === "string" ? b64u(unhex(a.sponsor_cap)) : "", createdAt: Number(a.created_at ?? 0), expiresAt: Number(a.expires_at ?? 0),
-          sponsor: { mode: (a.sponsor?.mode ?? "editor") as AgentMode, state: (a.sponsor?.state ?? "live") as PolicyAgent["sponsor"]["state"] }, owner: a.owner ? { mode_max: (a.owner.mode_max ?? "editor") as AgentMode, state: a.owner.state ?? "live" } : undefined,
+          sponsor: { mode: (a.sponsor?.mode ?? "editor"), state: (a.sponsor?.state ?? "live") }, owner: a.owner ? { mode_max: (a.owner.mode_max ?? "editor"), state: a.owner.state ?? "live" } : undefined,
           effective: { mode: eff.mode, state: eff.state } });
       }
       return { agents, all_agents: p.all_agents === "paused" ? "paused" : "live", protected_extra: [...(p.protected_extra ?? [])], settings: { ...(p.settings ?? {}) } };
@@ -1373,7 +1378,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     async setPolicy(c: PolicyChange): Promise<void> {
       await this.firstSync;
       if (this.role < 3) throw new Error("READ capability cannot write the policy");
-      if (C.isAgent(W.decodeCapCert(this.rec.chain[0]!))) throw new Error("agents never write the policy doc (AR1)");
+      if (C.isAgent(W.decodeCapCert(this.rec.chain[0]))) throw new Error("agents never write the policy doc (AR1)");
       const admin = this.role === 4;
       if (!admin && (c.owner || c.all_agents !== undefined || c.protected_extra || c.settings)) throw new Error("only an ADMIN writes the owner layer and share settings (AR1)");
       const pdoc = this.docs.get(POLICY_DOC_ID);
@@ -1502,14 +1507,14 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     accepted(a: Applied) {
       a.confirm?.();
       if (!a.author || a.checkpoint || a.kind !== 1) return;
-      let spans: Array<{ peer: bigint; from: number; to: number }> = [];
+      let spans: Array<{ peer: bigint; from: number; to: number }>;
       try { spans = a.spans ?? headerSpans(a.update); } catch { return; }
       const d = hex(a.docId), cap = hex(a.author.capId), seq = Number(a.seq);
-      this.turn(a.docId, cap, C.isAgent(a.author.certs[0]!));
+      this.turn(a.docId, cap, C.isAgent(a.author.certs[0]));
       for (const s of spans) this.ledger.push({ doc: d, peer: String(s.peer), from: s.from, to: s.to, cap, seq });
       this.saveLedgerSoon();
       if (eq(a.docId, POLICY_DOC_ID)) this.policyChanged();
-      if (listeners.op.size) emit({ type: "op", op: { roomIdB64u: this.roomIdB64u, docIdB64u: b64u(a.docId), path: this.pathForDoc(a.docId), capIdB64u: b64u(a.author.capId), seq, ...(a.tsMs ? { tsMs: a.tsMs } : {}), agent: C.isAgent(a.author.certs[0]!), kind: 1, spans: spans.map((s) => ({ peer: String(s.peer), from: s.from, to: s.to })) } });
+      if (listeners.op.size) emit({ type: "op", op: { roomIdB64u: this.roomIdB64u, docIdB64u: b64u(a.docId), path: this.pathForDoc(a.docId), capIdB64u: b64u(a.author.capId), seq, ...(a.tsMs ? { tsMs: a.tsMs } : {}), agent: C.isAgent(a.author.certs[0]), kind: 1, spans: spans.map((s) => ({ peer: String(s.peer), from: s.from, to: s.to })) } });
     }
     // ---------- swarm governor counters (AINV-05, L5) ----------
     /** per doc, the run of consecutive sequenced entries by agent caps with no person's entry between */
@@ -1550,9 +1555,9 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
      *  online ADMIN or of a lower-ranked online writer skips it. Agents and READ caps never adopt. */
     adoptRank(): number {
       if (this.role === 4) return 0;
-      if (this.role !== 3 || C.isAgent(W.decodeCapCert(this.rec.chain[0]!))) return -1;
+      if (this.role !== 3 || C.isAgent(W.decodeCapCert(this.rec.chain[0]))) return -1;
       const me = hex(this.rec.capId); let rank = 0;
-      for (const c of this.room.caps.values()) if (c.role >= 3 && !C.isAgent(c.certs[0]!) && !this.room.revoked.has(hex(c.capId)) && hex(c.capId) < me) rank++;
+      for (const c of this.room.caps.values()) if (c.role >= 3 && !C.isAgent(c.certs[0]) && !this.room.revoked.has(hex(c.capId)) && hex(c.capId) < me) rank++;
       return rank + 1;
     }
     private presenceSkip(): boolean {
@@ -1560,7 +1565,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       for (const p of this.presencePeers.values()) {
         if (now - p.at >= 30000 || p.agent) continue;
         const c = [...this.room.caps.values()].find((x) => b64u(x.capId) === p.capIdB64u);
-        if (c && (c.role === 4 || (c.role === 3 && !C.isAgent(c.certs[0]!) && hex(c.capId) < hex(this.rec.capId)))) return true;
+        if (c && (c.role === 4 || (c.role === 3 && !C.isAgent(c.certs[0]) && hex(c.capId) < hex(this.rec.capId)))) return true;
       }
       return false;
     }
@@ -1647,7 +1652,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
         let v = bySeq.get(l.seq);
         if (!v) { const name = agents[l.cap]?.name; bySeq.set(l.seq, v = { seq: l.seq, capIdB64u: b64u(unhex(l.cap)), agent: this.capIsAgent(l.cap), ...(typeof name === "string" && name ? { name } : {}), version: [] }); }
         const p = BigInt(l.peer), i = v.version.findIndex((f) => f.peer === p);
-        if (i < 0) v.version.push({ peer: p, counter: l.to - 1 }); else if (v.version[i]!.counter < l.to - 1) v.version[i]!.counter = l.to - 1;
+        if (i < 0) v.version.push({ peer: p, counter: l.to - 1 }); else if (v.version[i].counter < l.to - 1) v.version[i].counter = l.to - 1;
       }
       return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
     }
@@ -1672,7 +1677,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
     proposalFrom = new Map<string, string>();
     /** Accept (2.7 re-authoring): diff(base, proposed) applied under this device's own peer, merged as kind 1 */
     async acceptProposal(path: string, pidHex: string): Promise<Frontiers> {
-      if (this.role < 3 || C.isAgent(W.decodeCapCert(this.rec.chain[0]!))) throw new Error("only a person accepts a proposal");
+      if (this.role < 3 || C.isAgent(W.decodeCapCert(this.rec.chain[0]))) throw new Error("only a person accepts a proposal");
       const { id, doc, blobs } = this.proposalBlobs(path); const b = blobs.get(pidHex);
       if (!b || b[16] !== 1) throw new Error("no such pending proposal");
       const n = new DataView(b.buffer, b.byteOffset + 17).getUint32(0), end = 21 + 12 * n;
@@ -1739,7 +1744,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
           const F = toFrontiers(doc.frontiers()).map((f) => [f.peer, f.counter] as [bigint, number]);
           return { peer: C.H64(cat(A("obmp-rollback-v1"), id, capId, u64(BigInt(a)), u64(BigInt(b)), C.canonFr(F))), message: JSON.stringify({ kind: "rollback", cap: ck, a, b, fr: F.map(([p, c]) => [String(p), c]) }) };
         }, eq(id, INDEX_DOC_ID) ? null : this.docPaths(b64u(id))[0] ?? null);
-        res.orphans!.push(...r.orphans.map((o) => ({ docIdB64u: b64u(id), ...o }))); res.tainted!.push(...r.tainted.map((t) => ({ docIdB64u: b64u(id), ...t })));
+        res.orphans.push(...r.orphans.map((o) => ({ docIdB64u: b64u(id), ...o }))); res.tainted.push(...r.tainted.map((t) => ({ docIdB64u: b64u(id), ...t })));
         if (r.update) { this.importOwn(id, r.update); res.docs++; }
         res.restoredRuns += r.restored; res.removedRuns += r.removed; res.untrashed += r.untrashed;
       }
@@ -1756,7 +1761,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
      *  edit made after it by anyone */
     private naiveRollback(id: DocId, doc: LoroDoc, spans: Array<{ peer: string; from: number }>) {
       let deps: Array<{ peer: `${number}`; counter: number }> = [];
-      for (const s of spans) { const ch = doc.getChangeAt({ peer: s.peer as `${number}`, counter: s.from }); if (ch) { deps = ch.deps as typeof deps; break; } }
+      for (const s of spans) { const ch = doc.getChangeAt({ peer: s.peer as `${number}`, counter: s.from }); if (ch) { deps = ch.deps; break; } }
       const want = withFork(doc, deps, (f) => f.getText("body").toString());
       const t = doc.getText("body");
       for (const sp of diffAlgo1(t.toString(), want)) { if (sp.del) t.delete(sp.pos, sp.del); if (sp.insert) t.insert(sp.pos, sp.insert); }
@@ -1788,13 +1793,13 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
           for (const e of ev.events) if (e.diff.type === "text") editor.applyRemote(diffToDeltas(e.diff.diff as never).map((d) => ({ from: d.from + p.length, to: d.to + p.length, insert: d.insert })), true);
         } else syncEditor();
       });
-      const self = this;
+      const sh = () => this;   // the BoundDoc methods below run on the live share
       const k = hex(id);
       let done = false;
       const entry = { editor, unbind: () => {
-        if (done) return; done = true; unsub(); self.docs.unpin(id);
-        const set = self.bound.get(k); set?.delete(entry);
-        if (!set || set.size === 0) { self.bound.delete(k); self.disk?.unbound(id); }   // the last pane closed
+        if (done) return; done = true; unsub(); this.docs.unpin(id);
+        const set = this.bound.get(k); set?.delete(entry);
+        if (!set || set.size === 0) { this.bound.delete(k); this.disk?.unbound(id); }   // the last pane closed
       } };
       const set = this.bound.get(k) ?? new Set(); set.add(entry); this.bound.set(k, set);
       function syncEditor() { const cur = editor.text(), w = want(); if (cur !== w) editor.applyRemote(diffAlgo1(cur, w).map((s) => ({ from: s.pos, to: s.pos + s.del, insert: s.insert })), true); }
@@ -1802,7 +1807,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       const applyTo = (s0: string, tr: TextDelta[]) => { let out = s0; for (const d of [...tr].sort((a, b) => b.from - a.from)) out = out.slice(0, d.from) + d.insert + out.slice(d.to); return out; };
       return {
         local(tr) {
-          if (self.role < 3) return;
+          if (sh().role < 3) return;
           const p = prefix();
           if (p !== null && tr.every((d) => d.from >= p.length)) applyDeltas(doc, tr.map((d) => ({ from: d.from - p.length, to: d.to - p.length, insert: d.insert })), text);
           else {
@@ -1815,21 +1820,21 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
               const cur = text.toString();
               for (const s2 of diffAlgo1(cur, body)) { if (s2.del) text.delete(s2.pos, s2.del); if (s2.insert) text.insert(s2.pos, s2.insert); }
             } else draft = null;
-            doc.commit(); self.lastTextSeq.set(k, ++self.opSeq);
+            doc.commit(); sh().lastTextSeq.set(k, ++sh().opSeq);
             if (draft === null && editor.text() === full) syncEditor();      // ingest may normalize what was typed
             return;
           }
-          doc.commit(); self.lastTextSeq.set(k, ++self.opSeq);
+          doc.commit(); sh().lastTextSeq.set(k, ++sh().opSeq);
         },
         // Loro reports undo/redo as local changes, so the editor is brought to the doc text here. A local tree move
         // newer than this doc's last edit (or any, once the text stack is empty) is undone first, as one step.
         undo() {
-          const t = self.treeUndo.at(-1);
-          if (t && (t.seq > (self.lastTextSeq.get(k) ?? 0) || !undo.canUndo())) { self.treeUndo.pop(); self.undoTreeMove(t); return true; }
+          const t = sh().treeUndo.at(-1);
+          if (t && (t.seq > (sh().lastTextSeq.get(k) ?? 0) || !undo.canUndo())) { sh().treeUndo.pop(); sh().undoTreeMove(t); return true; }
           const ok = undo.canUndo() && undo.undo(); if (ok) { draft = null; pre = undefined; syncEditor(); } return !!ok;
         },
         redo() { const ok = undo.canRedo() && undo.redo(); if (ok) { draft = null; pre = undefined; syncEditor(); } return !!ok; },
-        presence(p: PresenceIn) { self.sendPresence(id, p); },
+        presence(p: PresenceIn) { sh().sendPresence(id, p); },
         unbind() { entry.unbind(); },
         undoManager: undo,
       } as BoundDoc;
@@ -1874,7 +1879,7 @@ export function createEngine(o: EngineOptions, x: EngineInternals = {}): Engine 
       if (text === undefined) {
         // U1: splices are UTF-16 offsets against the base (ports.ts Splice), as diffAlgo1 makes them
         const base = projectText(d, rel); const sps = edit.splices ?? [];
-        const mid = (i: number) => i > 0 && i < base.length && /[\uDC00-\uDFFF]/.test(base[i]!) && /[\uD800-\uDBFF]/.test(base[i - 1]!);
+        const mid = (i: number) => i > 0 && i < base.length && /[\uDC00-\uDFFF]/.test(base[i]) && /[\uD800-\uDBFF]/.test(base[i - 1]);
         for (const sp of sps) {
           if (!Number.isInteger(sp.pos) || !Number.isInteger(sp.del) || sp.pos < 0 || sp.del < 0 || sp.pos + sp.del > base.length) throw new Error("splice out of range of the base text");
           if (mid(sp.pos) || mid(sp.pos + sp.del)) throw new Error("splice splits a surrogate pair");

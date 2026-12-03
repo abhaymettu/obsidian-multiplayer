@@ -71,7 +71,7 @@ export class TextLog {
     if (k <= this.base) return;
     const i = this.log.findIndex((e) => e.rv !== null && e.rv >= k);
     if (i < 0) return;                                   // batch k not logged yet: keep everything
-    if (this.log[i]!.rv !== k) return;
+    if (this.log[i].rv !== k) return;
     this.log.splice(0, i + 1); this.base = k;
   }
   /** the model right after remote batch k, from the current model; null when batch k was trimmed or never sent */
@@ -80,7 +80,7 @@ export class TextLog {
     if (k === this.base) stop = 0;
     else { const i = this.log.findIndex((e) => e.rv === k); if (i < 0) return null; stop = i + 1; }
     let t = model;
-    for (let j = this.log.length - 1; j >= stop; j--) t = applyTD(t, this.log[j]!.inv);
+    for (let j = this.log.length - 1; j >= stop; j--) t = applyTD(t, this.log[j].inv);
     return t;
   }
   /** delta bytes held (tests) */
@@ -142,7 +142,7 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
   const store: StorePort = local.store ?? {
     get: (s, k) => rpc.call("store.get", s, k), put: (s, k, v) => rpc.call("store.put", s, k, v), del: (s, k) => rpc.call("store.del", s, k), reopen: () => rpc.call("store.reopen"),
   };
-  const random: RandomPort = local.random ?? { fill: (b) => { globalThis.crypto.getRandomValues(b); } };
+  const random: RandomPort = local.random ?? { fill: (b) => { crypto.getRandomValues(b); } };
   const socks = new Map<number, { msg: Array<(f: Uint8Array) => void>; close: Array<(c: number) => void>; open: boolean; early: Uint8Array[] }>();
   const transport: TransportPort = local.transport ?? {
     async open(url) {
@@ -221,7 +221,7 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
           rename: (a, b) => rpc.call("disk.rename", a, b), trash: (p) => rpc.call("disk.trash", p),
           watch: (cb) => { const id = ++wseq; watches.set(id, cb); rpc.emit("disk.watch", id); return () => { watches.delete(id); rpc.emit("disk.unwatch", id); }; },
           caseInsensitive: c.disk.caseInsensitive, normInsensitive: c.disk.normInsensitive, illegalChars: new RegExp(c.disk.illegal, c.disk.illegalFlags),
-          ...(c.disk.exists ? { exists: (p: string) => rpc.call("disk.exists", p) as Promise<boolean> } : {}),
+          ...(c.disk.exists ? { exists: (p: string) => rpc.call<boolean>("disk.exists", p) } : {}),
         } : undefined;
         x.onImport = (phase, room, oh, cap) => {
           if (phase === 0) impAt.set(oh, performance.now());
@@ -256,7 +256,7 @@ export function serveEngine(ep: Endpoint, local: WorkerLocal = {}): void {
           "makeAgentKey", "revokeMany", "setPolicy", "restore", "awaitAck", "presence", "acceptProposal", "rejectProposal", "rollbackCap",
           "listVersions", "awaitDurable", "authorship", "quarantined", "diverged", "heldDeletes", "shareDeletes", "undoDeletes", "setDual"];
         if (!allowed.includes(m)) throw new Error(`not callable: ${m}`);
-        const v = await (s as unknown as Record<string, (...a: unknown[]) => unknown>)[m]!(...args);
+        const v = await (s as unknown as Record<string, (...a: unknown[]) => unknown>)[m](...args);
         pushSnaps();
         return v;
       },

@@ -65,7 +65,7 @@ export default class MultiplayerPlugin extends Plugin {
     });
   }
 
-  override async onunload(): Promise<void> { await this.ctrl?.dispose(); }
+  override onunload(): void { void this.ctrl?.dispose(); }
 
   /** Editor undo/redo (palette, mobile toolbar) go to the engine's UndoManager when a shared binding owns the view. */
   private patchUndo(): void {

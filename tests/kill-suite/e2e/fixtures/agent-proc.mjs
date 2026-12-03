@@ -4,7 +4,11 @@
 import { createEngine } from "@obsidian-mp/core";
 import { randomFillSync } from "node:crypto";
 import { createInterface } from "node:readline";
-import { fetchTransport, memoryKeyPort, memoryStorePort, wsBase } from "../../../../packages/plugin/src/shared/net.ts";
+import { memoryKeyPort, memoryStorePort, wsBase } from "../../../../packages/plugin/src/shared/net.ts";
+import { fetchTransport } from "../../../../packages/web-guest/src/http.ts";
+
+// the shared net code and the guest transport call window.*; under Node the global object stands in
+globalThis.window ??= globalThis;
 
 const cfg = JSON.parse(process.argv[2]);
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");

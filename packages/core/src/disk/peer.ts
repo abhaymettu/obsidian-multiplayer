@@ -4,7 +4,7 @@
 import { decodeImportBlobMeta, type LoroDoc } from "loro-crdt";
 import type { ClockPort, DiskPort, DocId, FileSyncState, StorePort } from "../ports.js";
 import * as C from "../crypto/index.js";
-import { A, b64u, hex, unhex, utf8 } from "../util/bytes.js";
+import { A, hasC0OrDel, hex, unhex, utf8 } from "../util/bytes.js";
 import { diffAlgo1 } from "./algo1.js";
 import { ALGO, ingestText, opaqueReason, parsesAs, projectText, utf8Strict } from "./project.js";
 import { isStructured, sameStructured } from "../doc/structured.js";
@@ -82,8 +82,8 @@ export interface DiskHost {
 interface FileRt { state: FileSyncState; settleT: unknown; flushT: unknown; flushFirst: number; holdT: unknown; gen: number; gov: { hist: Array<{ h: string; remoteBefore: number }>; delay: number; trips: number; last: number }; remoteSeq: number; blobFails?: number; echo?: boolean }
 
 const H = (b: Uint8Array) => hex(C.H128(b));
-const enc = (x: unknown) => A(JSON.stringify(x, (_k, v) => (typeof v === "bigint" ? `${v}n` : v)));
-const decJ = <T>(b: Uint8Array): T => JSON.parse(utf8(b), (_k, v) => (typeof v === "string" && /^\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v)) as T;
+const enc = (x: unknown) => A(JSON.stringify(x, (_k, v: unknown) => (typeof v === "bigint" ? `${v}n` : v)));
+const decJ = <T>(b: Uint8Array): T => JSON.parse(utf8(b), (_k, v: unknown) => (typeof v === "string" && /^\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v)) as T;
 const frKey = (f: Fr) => f.map(([p, c]) => `${p}:${c}`).join(",");
 const eqBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]);
 const vvSum = (d: LoroDoc, f: Fr) => { let s = 0; for (const [, c] of vvAt(d, toLoroFr(f))) s += c; return s; };
@@ -112,7 +112,7 @@ export class DiskPeer {
    *  NUL or a control character is refused (the projection never makes one; this is the last guard). */
   abs(rel: string) {
     if (this.h.kind === "note") return this.h.rootPath;
-    if (!this.h.mutant?.noPathJail && rel.split("/").some((g) => g === "" || g === "." || g === ".." || /[\\\u0000-\u001f\u007f]/.test(g))) throw new Error(`refused path outside the share root: ${JSON.stringify(rel)}`);
+    if (!this.h.mutant?.noPathJail && rel.split("/").some((g) => g === "" || g === "." || g === ".." || g.includes("\\") || hasC0OrDel(g))) throw new Error(`refused path outside the share root: ${JSON.stringify(rel)}`);
     if (this.hidden(rel)) throw new Error(`refused default-ignored path: ${JSON.stringify(rel)}`);
     return `${this.h.rootPath}/${rel}`;
   }
@@ -834,8 +834,8 @@ export class DiskPeer {
   /** P0-4 (replaces the ERR_MASS_DELETE detach for a live wipe): the batch's deletes move to a local quarantine.
    *  Nothing is sent; the share stays attached; the user picks Share delete (shareDeletes) or Undo (undoDeletes). */
   private async rootExists(): Promise<boolean> {
-    const ex = this.h.disk.exists; if (!ex) return false;
-    try { return await ex.call(this.h.disk, this.h.rootPath); } catch { return false; }
+    const disk = this.h.disk; if (!disk.exists) return false;
+    try { return await disk.exists(this.h.rootPath); } catch { return false; }
   }
   private hold() {
     const b = this.delBatch; this.delBatch = null;
@@ -974,7 +974,7 @@ export class DiskPeer {
         if (this.h.kind === "folder" && artifactName(rel) && !this.h.mutant?.noSafeWrite) continue;   // P0-8: never shared
         const hop = CASE_TMP_RE.exec(rel);
         if (hop) {   // P0-8: a case hop cut short (crash): back to its target name, unless that name is taken
-          const to = rel.slice(0, hop.index + hop[1]!.length) + hop[2]!;
+          const to = rel.slice(0, hop.index + hop[1].length) + hop[2];
           if (!(await this.h.disk.read(this.abs(to)))) { try { await this.h.disk.rename(this.abs(rel), this.abs(to)); seen.add(to); await this.classify(to, true); } catch { /* left for the next scan */ } }
           continue;
         }

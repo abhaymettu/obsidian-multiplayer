@@ -14,7 +14,7 @@ export function pendingFor(ctrl: Controller, vaultPath: string): PendingProposal
   const rec = ctrl.recordFor(vaultPath);
   if (!rec) return [];
   const room = rec.room_id_b64u;
-  const h = ctrl.handle(room) as (ReturnType<Controller["handle"]> & { proposalText?: (p: string, pid: string) => string | undefined }) | undefined;
+  const h = ctrl.handle(room);
   if (!h || h.role < 3) return [];
   const rel = ctrl.relPath(rec, vaultPath);
   const agents = new Map(ctrl.policy(room).agents.map((a) => [a.capIdB64u, a.name]));

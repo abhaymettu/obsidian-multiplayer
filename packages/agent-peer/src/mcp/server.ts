@@ -7,13 +7,15 @@ import type { Redactor } from "../redact.js";
 import type { Edit, Mode } from "../backend/types.js";
 import { AgentSession, toolsForMode } from "../session.js";
 import { HANDOFFS } from "../convention/protected.js";
+import { setTimeout, clearTimeout } from "node:timers";
+import { CONFIG_DIR } from "@obsidian-mp/core/rules";
 
 export const SERVER_NAME = "obsidian-multiplayer";
 export const INSTRUCTIONS = [
   "Read AGENTS.md (and any .agents/skills/*/SKILL.md it points to) before you start.",
   "Writes merge with other people's and agents' edits; they are never refused for being concurrent.",
   "Pass base_version from your last read_file so your edit merges from what you saw.",
-  "Never write protected files (AGENTS.md, CLAUDE.md, SKILL.md, .agents/, .obsidian/ and the rest of share_info.protected).",
+  `Never write protected files (AGENTS.md, CLAUDE.md, SKILL.md, .agents/, ${CONFIG_DIR}/ and the rest of share_info.protected).`,
   "Hand work to another agent with handoff_signal; take work with claim_handoff and keep it with renew_claim.",
   "Obey steer events: frontmatter agent: pause or stop, checklist changes and > [!agent] callouts from people.",
 ].join("\n");
@@ -88,7 +90,7 @@ export class McpServer {
 
   async handleLine(line: string): Promise<void> {
     let msg: { id?: unknown; method?: string; params?: Json };
-    try { msg = JSON.parse(line); } catch { this.send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }); return; }
+    try { msg = JSON.parse(line) as typeof msg; } catch { this.send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }); return; }
     if (!msg || typeof msg.method !== "string") return;
     const isReq = msg.id !== undefined && msg.id !== null;
     try {
@@ -106,7 +108,7 @@ export class McpServer {
         return {
           protocolVersion: typeof p.protocolVersion === "string" ? p.protocolVersion : "2025-06-18",
           capabilities: { tools: { listChanged: true }, resources: { subscribe: true, listChanged: true }, prompts: {}, logging: {} },
-          serverInfo: { name: SERVER_NAME, version: "0.2.2" }, instructions: INSTRUCTIONS,
+          serverInfo: { name: SERVER_NAME, version: "0.2.3" }, instructions: INSTRUCTIONS,
         };
       case "notifications/initialized": case "notifications/cancelled": return undefined;
       case "ping": return {};
@@ -151,11 +153,11 @@ export class McpServer {
     const path = a.path as string;
     const wo = { base: a.base_version as string | undefined, ifUnchanged: a.if_unchanged as boolean | undefined, onHumanFocus: a.on_human_focus as "error" | "propose" | undefined };
     switch (name) {
-      case "share_info": return await s.shareInfo() as unknown as Json;
+      case "share_info": return await s.shareInfo();
       case "list_files": return { entries: await s.listFiles((a.path as string) ?? "", { recursive: a.recursive as boolean, glob: a.glob as string }) };
-      case "read_file": return await s.readFile(path, a.at as string | undefined) as unknown as Json;
+      case "read_file": return await s.readFile(path, a.at as string | undefined);
       case "search_grep": return await s.searchGrep(String(a.pattern), { path: a.path as string, regex: a.regex as boolean, icase: a.ignore_case as boolean, context: a.context as number, max: a.max as number }) as unknown as Json;
-      case "get_presence": return await s.getPresence() as unknown as Json;
+      case "get_presence": return await s.getPresence();
       case "set_presence": return await s.setPresence(path, typeof a.anchor === "number" ? { anchor: a.anchor, head: (a.head as number) ?? a.anchor } : undefined);
       case "watch_events": {
         const r = await s.watchEvents({ cursor: a.cursor as string, origin: a.origin as "human" | "any", steerUnverified: a.steer_unverified as boolean, timeoutMs: a.timeout_ms as number });
@@ -168,16 +170,16 @@ export class McpServer {
       case "upsert_csv_row": return wr(await s.write(path, { csvUpsert: { key: String(a.key), row: a.row as Record<string, string> } }));
       case "restore_file": return wr(await s.restoreFile(path, String(a.version)));
       case "move_file": return wr(await s.moveFile(String(a.from), String(a.to)));
-      case "delete_file": return await s.deleteFile(path) as unknown as Json;
+      case "delete_file": return await s.deleteFile(path);
       case "propose_edit": {
         const edit: Edit = typeof a.content === "string" ? { full: a.content } : { replace: (a.edits as Array<{ old: string; new: string }>) ?? [] };
         const r = await s.proposeEdit(path, edit, a.base_version as string | undefined);
         return { status: r.status, pid: r.pid, version: r.version };
       }
       case "propose_file": { const r = await s.proposeFile(path, String(a.content)); return { status: r.status, pid: r.pid, version: r.version }; }
-      case "handoff_signal": return await s.handoffSignal({ to: a.to as string, paths: a.paths as string[], note: a.note as string, event: a.event as "offer", id: a.handoff_id as string }) as unknown as Json;
-      case "claim_handoff": return await s.claimHandoff(String(a.handoff_id), a.lease_ms as number | undefined) as unknown as Json;
-      case "renew_claim": return await s.renewClaim(String(a.handoff_id)) as unknown as Json;
+      case "handoff_signal": return await s.handoffSignal({ to: a.to as string, paths: a.paths as string[], note: a.note as string, event: a.event as "offer", id: a.handoff_id as string });
+      case "claim_handoff": return await s.claimHandoff(String(a.handoff_id), a.lease_ms as number | undefined);
+      case "renew_claim": return await s.renewClaim(String(a.handoff_id));
     }
     throw err("USAGE", `unknown tool ${name}`);
   }
@@ -220,7 +222,7 @@ function wr(r: { status: string; version: string; pid?: string; conflictPath?: s
   return { status: r.status, version: r.version, ...(r.pid ? { pid: r.pid } : {}), ...(r.conflictPath ? { conflict_path: r.conflictPath } : {}) };
 }
 export function eventJson(ev: unknown): Json {
-  return JSON.parse(JSON.stringify(ev, (_k, v) => (typeof v === "bigint" ? String(v) : v))) as Json;
+  return JSON.parse(JSON.stringify(ev, (_k, v: unknown) => (typeof v === "bigint" ? String(v) : v))) as Json;
 }
 function parseUri(uri: string): { share: string; path: string } {
   const m = /^obmp:\/\/([^/]+)\/(.+)$/.exec(uri);

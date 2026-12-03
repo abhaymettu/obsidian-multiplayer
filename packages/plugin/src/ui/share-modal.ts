@@ -95,7 +95,7 @@ export class ShareModal extends Modal {
     const agentCaps = new Set(this.ctrl.policy(room).agents.map((a) => a.capIdB64u));
     for (const p of peers.filter((x) => !agentCaps.has(x.capIdB64u))) {
       const row = el.createDiv({ cls: "obmp-person" });
-      row.appendChild(avatarEl(document, p));
+      row.appendChild(avatarEl(row.doc, p));
       const meta = row.createDiv({ cls: "obmp-person-meta" });
       meta.createDiv({ cls: "obmp-person-name", text: spellBidi(p.name || "Guest") });
       meta.createDiv({ cls: "obmp-person-sub", text: p.agent ? "Agent" : p.path ? spellBidi(p.path) : "Here now" });

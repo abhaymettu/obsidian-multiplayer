@@ -45,7 +45,7 @@ function parse(src: string, icase: boolean): Node {
     let x = atom();
     for (;;) {
       const c = cps[i];
-      let min = -1, max = -1;
+      let min: number, max: number;
       if (c === "*") { min = 0; max = Infinity; i++; }
       else if (c === "+") { min = 1; max = Infinity; i++; }
       else if (c === "?") { min = 0; max = 1; i++; }
@@ -157,7 +157,7 @@ export function compileMatcher(pattern: string, o: { regex?: boolean; icase?: bo
   return {
     test(line: string): boolean {
       const cps = Array.from(line);
-      let cl: number[] = [], nl: number[] = [];
+      let cl: number[] = [], nl: number[];
       let gen = 1;
       const mark = new Int32Array(n);
       const add = (list: number[], pc: number, pos: number, stack: number[]): boolean => {
@@ -184,7 +184,7 @@ export function compileMatcher(pattern: string, o: { regex?: boolean; icase?: bo
         gen++;
         nl = [];
         for (const q of cl) { const ins = prog[q] as { op: "char"; test: Test }; if (ins.test(c) && add(nl, q + 1, pos + 1, st)) return true; }
-        [cl, nl] = [nl, cl];
+        cl = nl;
       }
       return false;
     },

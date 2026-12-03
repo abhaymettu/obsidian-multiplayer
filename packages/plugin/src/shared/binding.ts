@@ -125,7 +125,7 @@ export class RemoteBinding {
       this.anchorHint ||= scrollAnchor;
       if (!this.imeHeld) {
         this.imeHeld = true;
-        this.imeTimer = setTimeout(() => this.endComposition(), IME_HOLD_MAX_MS);
+        this.imeTimer = window.setTimeout(() => this.endComposition(), IME_HOLD_MAX_MS);
       }
       return;
     }
@@ -141,7 +141,7 @@ export class RemoteBinding {
 
   /** Release composition-held remote text. Called by compositionend and by the five-second guard. */
   endComposition(): void {
-    if (this.imeTimer) clearTimeout(this.imeTimer as ReturnType<typeof setTimeout>);
+    if (this.imeTimer) window.clearTimeout(this.imeTimer as number);
     this.imeTimer = null;
     if (!this.imeHeld) return;
     this.imeHeld = false;
@@ -204,7 +204,7 @@ export class RemoteBinding {
   }
 
   private coalescingOff(): boolean {
-    return !!(globalThis as { __obmpMutant?: { noRenderCoalescing?: boolean } }).__obmpMutant?.noRenderCoalescing;
+    return !!(window as { __obmpMutant?: { noRenderCoalescing?: boolean } }).__obmpMutant?.noRenderCoalescing;
   }
 
   private agentWork(t: number): boolean {
@@ -222,7 +222,7 @@ export class RemoteBinding {
       const t = this.now();
       const wait = this.agentCaretAt + 1000 / AGENT_CARET_HZ - t;
       if (wait > 0) {
-        this.agentCaretTimer ??= setTimeout(() => {
+        this.agentCaretTimer ??= window.setTimeout(() => {
           this.agentCaretTimer = null;
           this.agentCaretAt = this.now();
           if (this.peersDirty) this.schedule("raf");
@@ -237,11 +237,11 @@ export class RemoteBinding {
   }
 
   private agentCaretAt = -Infinity;
-  private agentCaretTimer: ReturnType<typeof setTimeout> | null = null;
+  private agentCaretTimer: number | null = null;
 
   private flooding(): boolean {
     // LOAD-01 mutant row: render every agent op as it arrives
-    if ((globalThis as { __obmpMutant?: { noRenderCoalescing?: boolean } }).__obmpMutant?.noRenderCoalescing) return false;
+    if ((window as { __obmpMutant?: { noRenderCoalescing?: boolean } }).__obmpMutant?.noRenderCoalescing) return false;
     return this.calls.length > FLOOD_CALLS_PER_S;
   }
 
@@ -249,7 +249,7 @@ export class RemoteBinding {
   private peersFrame(): void {
     const view = this.view;
     if (!view || this.peersRaf != null) return;
-    const win = (view.dom.ownerDocument.defaultView ?? globalThis) as Window & typeof globalThis;
+    const win = view.dom.ownerDocument.defaultView ?? window;
     this.peersRaf = win.requestAnimationFrame(() => {
       this.peersRaf = null;
       if (!this.view || !this.peersDirty) return;
@@ -283,15 +283,15 @@ export class RemoteBinding {
       this.flush();
       this.flushingAgent = false;
     };
-    const win = (this.view?.dom.ownerDocument.defaultView ?? globalThis) as Window & typeof globalThis;
-    this.handle = mode === "raf" && typeof win.requestAnimationFrame === "function" ? win.requestAnimationFrame(run) : setTimeout(run, mode === "timer" ? this.floodMs : mode === "agent" ? this.agentMs : 16);
+    const win = this.view?.dom.ownerDocument.defaultView ?? window;
+    this.handle = mode === "raf" && typeof win.requestAnimationFrame === "function" ? win.requestAnimationFrame(run) : window.setTimeout(run, mode === "timer" ? this.floodMs : mode === "agent" ? this.agentMs : 16);
   }
 
   private cancel(): void {
     if (this.handle == null) return;
-    const win = (this.view?.dom.ownerDocument.defaultView ?? globalThis) as Window & typeof globalThis;
+    const win = this.view?.dom.ownerDocument.defaultView ?? window;
     if (this.scheduled === "raf" && typeof win.cancelAnimationFrame === "function") win.cancelAnimationFrame(this.handle as number);
-    else clearTimeout(this.handle as ReturnType<typeof setTimeout>);
+    else window.clearTimeout(this.handle as number);
     this.handle = null;
     this.scheduled = "idle";
   }
@@ -330,7 +330,7 @@ export class RemoteBinding {
       } else this.heldSince = null;
     }
     if (hold) {
-      const win = view.dom.ownerDocument.defaultView ?? globalThis;
+      const win = view.dom.ownerDocument.defaultView ?? window;
       win.setTimeout(() => this.schedule("raf"), Math.max(50, FENCE_HOLD_MAX_MS - (t - (this.heldSince ?? t)) + 20));
     }
     const ghostChanged = (this.ghost?.pos ?? -1) !== (ghost?.pos ?? -1) || (this.ghost?.text ?? "") !== (ghost?.text ?? "");
@@ -430,7 +430,7 @@ export class RemoteBinding {
   /** Selection changed: tell the engine (throttled), in engine offsets. */
   sendPresence(): void {
     if (this.presenceTimer != null) return;
-    this.presenceTimer = setTimeout(() => {
+    this.presenceTimer = window.setTimeout(() => {
       this.presenceTimer = null;
       const v = this.view;
       if (!v || !this.bound) return;
@@ -446,13 +446,13 @@ export class RemoteBinding {
   }
 
   destroy(): void {
-    if (this.imeTimer) clearTimeout(this.imeTimer as ReturnType<typeof setTimeout>);
+    if (this.imeTimer) window.clearTimeout(this.imeTimer as number);
     this.imeHeld = false;
     // show held or batched remote text before the view goes, so Obsidian's last save of it carries the engine's text
     if (this.view?.dom.isConnected) this.flush(true);
     this.cancel();
-    if (this.presenceTimer != null) clearTimeout(this.presenceTimer as ReturnType<typeof setTimeout>);
-    if (this.agentCaretTimer != null) clearTimeout(this.agentCaretTimer);
+    if (this.presenceTimer != null) window.clearTimeout(this.presenceTimer as number);
+    if (this.agentCaretTimer != null) window.clearTimeout(this.agentCaretTimer);
     this.bound?.unbind();
     this.bound = null;
     this.view = null;
@@ -585,9 +585,7 @@ class CaretWidget extends WidgetType {
   toDOM(view: EditorView): HTMLElement {
     const doc = view.dom.ownerDocument;
     const idx = peerIndex(this.peer);
-    const wrap = doc.createElement("span");
-    wrap.className = `obmp-caret obmp-c${idx}${this.peer.agent ? " obmp-agent" : ""}${this.clamped ? " obmp-clamped" : ""}`;
-    wrap.setAttribute("data-cap", this.peer.capIdB64u);
+    const wrap = createSpan({ cls: `obmp-caret obmp-c${idx}${this.peer.agent ? " obmp-agent" : ""}${this.clamped ? " obmp-clamped" : ""}`, attr: { "data-cap": this.peer.capIdB64u } });
     wrap.appendChild(doc.createTextNode("\u2060"));
     const badge = badgeEl(doc, this.peer, "obmp-caret-badge");
     if (this.clamped) {
@@ -611,12 +609,8 @@ class GhostWidget extends WidgetType {
   override eq(o: GhostWidget): boolean {
     return o.text === this.text;
   }
-  toDOM(view: EditorView): HTMLElement {
-    const el = view.dom.ownerDocument.createElement("span");
-    el.className = "obmp-ghost";
-    el.textContent = this.text;
-    el.setAttribute("aria-label", "Incoming code block");
-    return el;
+  toDOM(): HTMLElement {
+    return createSpan({ cls: "obmp-ghost", text: this.text, attr: { "aria-label": "Incoming code block" } });
   }
 }
 

@@ -1,10 +1,9 @@
-// Day-1 release assets: dist/plugin-release/{main.js, manifest.json, styles.css} flat (GitHub release assets for
-// BRAT and the community plugin store, curl / PowerShell installers) plus <id>-<v>.zip holding the
-// same three files under <id>/ (drop into <vault>/.obsidian/plugins). BRAT and the store read
-// manifest.json and versions.json from the repo root, so the root copies must match this package's.
-// Run after `pnpm --filter obsidian-multiplayer build`. Exit 1 on any failed check.
-import { readFileSync, writeFileSync, mkdirSync, rmSync, statSync } from "node:fs";
-import { crc32, gzipSync } from "node:zlib";
+// Release assets: dist/plugin-release/{main.js, manifest.json, styles.css}, the only files Obsidian downloads
+// (community directory, BRAT, curl / PowerShell installers). BRAT and the store read manifest.json and
+// versions.json from the repo root, so the root copies must match this package's.
+// Run after `pnpm build`. Exit 1 on any failed check. .github/workflows/release.yml runs it on a tag push.
+import { readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { gzipSync } from "node:zlib";
 import { join } from "node:path";
 
 const pkgDir = new URL("..", import.meta.url).pathname;
@@ -38,46 +37,13 @@ check(versions[manifest.version] === manifest.minAppVersion, `versions.json ${ma
 
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
-const entries = [];
 for (const f of FILES) {
   const buf = readFileSync(join(pkgDir, f));
   writeFileSync(join(out, f), buf);
-  entries.push({ name: `${manifest.id}/${f}`, buf });
   console.log(`size ${f.padEnd(14)} ${String(buf.length).padStart(9)} B  gzip ${String(gzipSync(buf).length).padStart(8)} B`);
 }
-const zipName = `${manifest.id}-${manifest.version}.zip`;
-writeFileSync(join(out, zipName), storeZip(entries));
-console.log(`size ${zipName.padEnd(14)} ${String(statSync(join(out, zipName)).size).padStart(9)} B`);
 console.log(`out  ${out}`);
 if (fail.length) {
   console.log(`\n${fail.length} check(s) failed`);
   process.exit(1);
-}
-
-/** Minimal stored (uncompressed) zip: every unzip, Finder and Explorer opens it. */
-function storeZip(files) {
-  const parts = [];
-  const central = [];
-  let off = 0;
-  for (const { name, buf } of files) {
-    const n = Buffer.from(name, "utf8");
-    const crc = crc32(buf) >>> 0;
-    const h = Buffer.alloc(30);
-    h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(20, 4); h.writeUInt16LE(0x0800, 6); h.writeUInt16LE(0, 8);
-    h.writeUInt16LE(0, 10); h.writeUInt16LE(0x21, 12); h.writeUInt32LE(crc, 14); h.writeUInt32LE(buf.length, 18);
-    h.writeUInt32LE(buf.length, 22); h.writeUInt16LE(n.length, 26); h.writeUInt16LE(0, 28);
-    parts.push(h, n, buf);
-    const c = Buffer.alloc(46);
-    c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(20, 4); c.writeUInt16LE(20, 6); c.writeUInt16LE(0x0800, 8);
-    c.writeUInt16LE(0, 10); c.writeUInt16LE(0, 12); c.writeUInt16LE(0x21, 14); c.writeUInt32LE(crc, 16);
-    c.writeUInt32LE(buf.length, 20); c.writeUInt32LE(buf.length, 24); c.writeUInt16LE(n.length, 28);
-    c.writeUInt32LE(off, 42);
-    central.push(c, n);
-    off += 30 + n.length + buf.length;
-  }
-  const cd = Buffer.concat(central);
-  const e = Buffer.alloc(22);
-  e.writeUInt32LE(0x06054b50, 0); e.writeUInt16LE(files.length, 8); e.writeUInt16LE(files.length, 10);
-  e.writeUInt32LE(cd.length, 12); e.writeUInt32LE(off, 16);
-  return Buffer.concat([...parts, cd, e]);
 }

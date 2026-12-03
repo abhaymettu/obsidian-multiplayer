@@ -1,6 +1,6 @@
 // Production Node ports for the core Engine (UNIFIED-SPEC 1.3): the mount folder as a DiskPort through the O_NOFOLLOW
-// jail, keys and engine state as 0600 files under OBMP_HOME, the relay over Node's global WebSocket and fetch.
-// No native modules: Node 22+ ships WebSocket, fetch and recursive fs.watch on macOS, Linux and Windows.
+// jail, keys and engine state as 0600 files under OBMP_HOME, the relay over Node's global WebSocket and node:http(s).
+// No native modules: Node 22+ ships WebSocket and recursive fs.watch on macOS, Linux and Windows.
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
@@ -8,8 +8,10 @@ import { webcrypto } from "node:crypto";
 import type { ClockPort, DiskPort, HttpReq, HttpRes, KeyPort, RandomPort, Socket, StorePort, TransportPort } from "../../../core/src/ports.js";
 import { H128 } from "../../../core/src/crypto/primitives.js";
 import { VaultJail } from "../ports/jail.js";
+import { nodeHttp } from "./http.js";
 import { ignoredByDefault } from "../convention/ignore.js";
 import { STAGING_RE } from "../backend/native.js";
+import { setTimeout, clearTimeout } from "node:timers";
 
 const eq = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]);
 const fileName = (s: string) => Buffer.from(s, "utf8").toString("base64url") || "_";
@@ -40,13 +42,17 @@ export function nodeStorePort(dir: string): StorePort {
   const of = (s: string) => { let m = maps.get(s); if (!m) { m = new FileMap(path.join(dir, fileName(s))); maps.set(s, m); } return m; };
   return { get: (s, k) => of(s).get(k), put: (s, k, v) => of(s).put(k, v), del: (s, k) => of(s).del(k), reopen: async () => {} };
 }
+// DiskPort.illegalChars: Windows refuses C0 controls (U+0000 to U+001F) and \ : * ? " < > | in names, POSIX only NUL.
+// \p{Cc} also holds DEL and the C1 controls (U+007F to U+009F), which Windows allows, so the lookahead leaves them out.
+const ILLEGAL_WIN32 = /(?![\x7F-\x9F])[\p{Cc}\\:*?"<>|]/u;
+const ILLEGAL_POSIX = /\0/;
 export const nodeClock: ClockPort = { now: () => Date.now(), setTimeout: (f, ms) => setTimeout(f, ms), clearTimeout: (h) => clearTimeout(h as NodeJS.Timeout) };
 export const nodeRandom: RandomPort = { fill: (b) => void webcrypto.getRandomValues(b as Uint8Array<ArrayBuffer>) };
 
 export function nodeTransport(o: { onSocket?: () => void } = {}): TransportPort {
   return {
     open(url: string): Promise<Socket> {
-      const WS = (globalThis as { WebSocket?: typeof WebSocket }).WebSocket;
+      const WS = typeof WebSocket === "function" ? WebSocket : undefined;
       if (!WS) return Promise.reject(new Error("this Node has no global WebSocket; obmp-agent needs Node 22 or newer"));
       o.onSocket?.();
       return new Promise((resolve, reject) => {
@@ -64,10 +70,9 @@ export function nodeTransport(o: { onSocket?: () => void } = {}): TransportPort 
       });
     },
     async http(req: HttpReq): Promise<HttpRes> {
-      const r = await fetch(req.url, { method: req.method, headers: req.headers, body: req.body ? req.body.slice() : undefined, cache: "no-store", redirect: "error" });
-      const headers: Record<string, string> = {};
-      r.headers.forEach((v, k) => { headers[k] = v; });
-      return { status: r.status, headers, body: new Uint8Array(await r.arrayBuffer()) };
+      const r = await nodeHttp(req.url, { method: req.method, headers: req.headers, body: req.body });
+      if (r.status >= 300 && r.status < 400) throw new Error(`relay redirected (HTTP ${r.status}); redirects are refused`);
+      return r;
     },
   };
 }
@@ -81,7 +86,7 @@ export function nodeTransport(o: { onSocket?: () => void } = {}): TransportPort 
 export class NodeDiskPort implements DiskPort {
   readonly jail: VaultJail;
   readonly caseInsensitive = process.platform === "darwin" || process.platform === "win32";
-  readonly illegalChars = process.platform === "win32" ? /[\u0000-\u001f\\:*?"<>|]/ : /[\u0000]/;
+  readonly illegalChars = process.platform === "win32" ? ILLEGAL_WIN32 : ILLEGAL_POSIX;
   private known = new Map<string, string>();   // rel -> "size:mtimeNs" of the last state the engine was told about
   readonly dir: string; readonly prefix: string;
   constructor(dir: string, prefix: string) { this.dir = dir; this.prefix = prefix; this.jail = new VaultJail(dir); }

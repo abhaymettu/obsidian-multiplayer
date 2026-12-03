@@ -1,12 +1,13 @@
 // AR2 protected paths (UNIFIED-SPEC 2.5.2): the fixed contract list plus owner globs (`protected_extra`).
 // Matching on the canonical path (NFC, simple case fold); a path is protected when it or any ancestor matches.
+import { CONFIG_DIR } from "@obsidian-mp/core/rules";
 import { foldPath } from "../ports/path.js";
 
 export const AR2_LIST = [
   "**/AGENTS.md", "**/CLAUDE.md", "**/GEMINI.md", "**/SKILL.md",
   "**/.cursorrules", "**/.windsurfrules", "**/copilot-instructions.md", "**/.mcp.json",
   ".agents/**",
-  "**/.obsidian/**", "**/.github/**", "**/.claude/**", "**/.codex/**", "**/.cursor/**", "**/.vscode/**",
+  `**/${CONFIG_DIR}/**`, "**/.github/**", "**/.claude/**", "**/.codex/**", "**/.cursor/**", "**/.vscode/**",
 ];
 export const HANDOFFS = ".agents/handoffs.jsonl";
 

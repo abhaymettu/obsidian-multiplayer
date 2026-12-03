@@ -3,7 +3,10 @@
 import { createEngine } from "@obsidian-mp/core";
 import type { BoundDoc, EditorPort, Engine, EngineEvent, EngineOptions, KeyPort, ShareHandle, TextDelta } from "@obsidian-mp/core";
 import { randomFillSync } from "node:crypto";
-import { fetchTransport, memoryKeyPort, memoryStorePort, wsBase } from "../../../../packages/plugin/src/shared/net";
+import { memoryKeyPort, memoryStorePort, wsBase } from "../../../../packages/plugin/src/shared/net";
+import { fetchTransport } from "../../../../packages/web-guest/src/http";
+// the guest transport calls window.fetch; under Node the global object stands in
+(globalThis as { window?: unknown }).window ??= globalThis;
 
 export interface PeerOpts {
   name: string;

@@ -17,7 +17,7 @@ function spawnEngineWorker(inflate: Inflate = inflatePart): WorkerHandle {
     if (dead) return;
     const url = URL.createObjectURL(new Blob([js as unknown as BlobPart], { type: "text/javascript" }));
     const w = new Worker(url, { name: "obsidian-multiplayer engine" });
-    setTimeout(() => URL.revokeObjectURL(url), 0);
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
     if (dead) { w.terminate(); return; }
     worker = w;
     w.addEventListener("message", (e) => { for (const cb of listeners) cb(e.data); });

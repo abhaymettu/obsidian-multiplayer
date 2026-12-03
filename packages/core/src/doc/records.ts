@@ -34,7 +34,7 @@ export function ingestRecords(doc: LoroDoc, text: string): boolean {
   let s = 0; while (s < cur.length - p && s < r.lines.length - p && cur[cur.length - 1 - s] === r.lines[r.lines.length - 1 - s]) s++;
   const del = cur.length - p - s;
   if (del) list.delete(p, del);
-  for (let i = p; i < r.lines.length - s; i++) list.insert(i, r.lines[i]!);
+  for (let i = p; i < r.lines.length - s; i++) list.insert(i, r.lines[i]);
   const meta = doc.getMap("meta"), m = meta.get("records") as { eol?: string; finalNewline?: boolean } | undefined;
   if (m?.eol !== r.eol || m?.finalNewline !== r.finalNewline) meta.set("records", { eol: r.eol, finalNewline: r.finalNewline });
   return true;

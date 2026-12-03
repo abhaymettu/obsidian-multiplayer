@@ -2,6 +2,7 @@
 // last writer wins, the file always emitted from the model (never merged as text), so no merge can produce invalid
 // JSON or YAML, a duplicate id, or an edge to a missing node. Invalid disk text never enters the CRDT (draft).
 import { LoroMap, LoroText, type LoroDoc } from "loro-crdt";
+import { isLoroMap, keysOf } from "./loro-keys.js";
 import YAML from "yaml";
 import { diffAlgo1 } from "../disk/algo1.js";
 
@@ -35,7 +36,7 @@ export function textTooDeep(t: string): boolean {
   if (docMutant.noDepthCap) return false;
   let d = 0, q = "", lineStart = true, ind = 0;
   for (let i = 0; i < t.length; i++) {
-    const c = t[i]!;
+    const c = t[i];
     if (q) { if (c === "\\" && q === '"') i++; else if (c === q) q = ""; else if (c === "\n") { lineStart = true; ind = 0; } continue; }
     if (lineStart) { if (c === " ") { if (++ind > 2 * MAX_DEPTH) return true; continue; } lineStart = false; }
     if (c === "\n") { lineStart = true; ind = 0; } else if (c === '"' || c === "'") q = c;
@@ -55,12 +56,12 @@ function syncText(t: LoroText, want: string) {
   for (const sp of diffAlgo1(t.toString(), want)) { if (sp.del) t.delete(sp.pos, sp.del); if (sp.insert) t.insert(sp.pos, sp.insert); }
 }
 /** Field keys of a child map, in insertion-independent order. */
-const fieldKeys = (m: LoroMap) => m.keys().filter((k) => k.startsWith(F)).map((k) => k.slice(F.length));
+const fieldKeys = (m: LoroMap) => keysOf(m).filter((k) => k.startsWith(F)).map((k) => k.slice(F.length));
 function syncFields(m: LoroMap, want: Obj, skip: Set<string>) {
   for (const k of fieldKeys(m)) if (!(k in want) || skip.has(k)) m.delete(F + k);
   for (const [k, v] of Object.entries(want)) if (!skip.has(k)) setIf(m, F + k, v);
 }
-const child = (parent: LoroMap, k: string): LoroMap => { const c = parent.get(k); return c instanceof LoroMap ? c : parent.setContainer(k, new LoroMap()); };
+const child = (parent: LoroMap, k: string): LoroMap => { const c: unknown = parent.get(k); return isLoroMap(c) ? c : parent.setContainer(k, new LoroMap()); };
 
 // ---------------------------------------------------------------- Canvas ----------------------------------------------------------------
 const NODE_ORDER = ["id", "type", "text", "file", "subpath", "url", "label", "x", "y", "width", "height", "color"];
@@ -76,8 +77,8 @@ interface PNode { id: string; z: number; obj: Obj }
 function canvasNodes(doc: LoroDoc): PNode[] {
   const { nodes } = canvasModel(doc);
   const out: PNode[] = [];
-  for (const id of nodes.keys()) {
-    const m = nodes.get(id); if (!(m instanceof LoroMap)) continue;
+  for (const id of keysOf(nodes)) {
+    const m: unknown = nodes.get(id); if (!isLoroMap(m)) continue;
     const o: Obj = { id };
     for (const k of fieldKeys(m)) o[k] = m.get(F + k) as J;
     const t = m.get("text"); if (t instanceof LoroText) o.text = t.toString();
@@ -91,8 +92,8 @@ function canvasNodes(doc: LoroDoc): PNode[] {
 function canvasEdges(doc: LoroDoc, live: Set<string>): Obj[] {
   const { edges } = canvasModel(doc);
   const out: Obj[] = [];
-  for (const id of [...edges.keys()].sort()) {
-    const m = edges.get(id); if (!(m instanceof LoroMap)) continue;
+  for (const id of [...keysOf(edges)].sort()) {
+    const m: unknown = edges.get(id); if (!isLoroMap(m)) continue;
     const o: Obj = { id };
     for (const k of fieldKeys(m)) o[k] = m.get(F + k) as J;
     if (!live.has(String(o.fromNode)) || !live.has(String(o.toNode))) continue;
@@ -105,7 +106,7 @@ function projectCanvas(doc: LoroDoc): string {
   if (!top.get(SEEN)) return "";
   const nodes = canvasNodes(doc);
   const out: Obj = { nodes: nodes.map((n) => n.obj), edges: canvasEdges(doc, new Set(nodes.map((n) => n.id))) };
-  for (const k of top.keys().filter((x) => x.startsWith(F)).sort()) out[k.slice(F.length)] = top.get(k) as J;
+  for (const k of keysOf(top).filter((x) => x.startsWith(F)).sort()) out[k.slice(F.length)] = top.get(k) as J;
   return JSON.stringify(out, null, "\t");
 }
 /** Positions a node may keep: the longest run of existing nodes, in disk order, whose z already increases. */
@@ -114,12 +115,12 @@ function keepByLis(zs: Array<number | null>): Set<number> {
   zs.forEach((z, i) => {
     if (z === null) return;
     let lo = 0, hi = tails.length;
-    while (lo < hi) { const mid = (lo + hi) >> 1; if (zs[tails[mid]!]! < z) lo = mid + 1; else hi = mid; }
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (zs[tails[mid]]! < z) lo = mid + 1; else hi = mid; }
     if (lo > 0) prev[i] = tails[lo - 1]!;
     tails[lo] = i;
   });
   const keep = new Set<number>();
-  for (let i = tails.length ? tails[tails.length - 1]! : -1; i >= 0; i = prev[i]!) keep.add(i);
+  for (let i = tails.length ? tails[tails.length - 1] : -1; i >= 0; i = prev[i]!) keep.add(i);
   return keep;
 }
 function ingestCanvas(doc: LoroDoc, text: string): boolean {
@@ -136,12 +137,12 @@ function ingestCanvas(doc: LoroDoc, text: string): boolean {
   if (new Set(nodeIds).size !== nodeIds.length || new Set(edgeIds).size !== edgeIds.length) return false;
   if (!top.get(SEEN)) top.set(SEEN, true);
   // edges the base projected (both endpoints present) may be deleted by their absence; dangling ones may not (I8)
-  const before = new Set(nodes.keys());
+  const before = new Set(keysOf(nodes));
   const projected = new Set(canvasEdges(doc, before).map((e) => e.id as string));
   // ---- nodes ----
   const want = new Set(nodeIds);
   for (const id of before) if (!want.has(id)) nodes.delete(id);
-  const zs = nodeIds.map((id) => { const m = nodes.get(id); return m instanceof LoroMap && typeof m.get("z") === "number" ? (m.get("z") as number) : null; });
+  const zs = nodeIds.map((id) => { const m = nodes.get(id); return isLoroMap(m) && typeof m.get("z") === "number" ? (m.get("z") as number) : null; });
   const keep = keepByLis(zs);
   let lo = -Infinity;
   (dn as Obj[]).forEach((n, i) => {
@@ -161,10 +162,10 @@ function ingestCanvas(doc: LoroDoc, text: string): boolean {
   });
   // ---- edges ----
   const wantE = new Set(edgeIds);
-  for (const id of edges.keys()) if (!wantE.has(id) && projected.has(id)) edges.delete(id);
+  for (const id of keysOf(edges)) if (!wantE.has(id) && projected.has(id)) edges.delete(id);
   for (const e of de as Obj[]) syncFields(child(edges, e.id as string), e, EDGE_SKIP);
   // ---- unknown top-level keys: opaque, last writer wins ----
-  for (const k of top.keys()) if (k.startsWith(F) && !(k.slice(F.length) in data)) top.delete(k);
+  for (const k of keysOf(top)) if (k.startsWith(F) && !(k.slice(F.length) in data)) top.delete(k);
   for (const [k, v] of Object.entries(data)) if (k !== "nodes" && k !== "edges") setIf(top, F + k, v);
   return true;
 }
@@ -182,14 +183,14 @@ function baseObject(doc: LoroDoc): Obj | null {
   const o: Obj = {};
   if (b.top.get(F + "filters") !== undefined) o.filters = b.top.get(F + "filters") as J;
   if (has("formulas")) o.formulas = mapFields(b.formulas);
-  if (has("properties")) { const p: Obj = {}; for (const id of b.properties.keys()) { const m = b.properties.get(id); if (m instanceof LoroMap) p[id] = mapFields(m); } o.properties = p; }
+  if (has("properties")) { const p: Obj = {}; for (const id of keysOf(b.properties)) { const m: unknown = b.properties.get(id); if (isLoroMap(m)) p[id] = mapFields(m); } o.properties = p; }
   if (has("summaries")) o.summaries = mapFields(b.summaries);
   if (has("views")) {
     const vs: J[] = [];
-    for (let i = 0; i < b.views.length; i++) { const m = b.views.get(i); if (m instanceof LoroMap) vs.push(ordered(mapFields(m), ["type", "name", "limit", "groupBy", "filters", "order", "sort"])); }
+    for (let i = 0; i < b.views.length; i++) { const m: unknown = b.views.get(i); if (isLoroMap(m)) vs.push(ordered(mapFields(m), ["type", "name", "limit", "groupBy", "filters", "order", "sort"])); }
     o.views = vs;
   }
-  for (const k of b.top.keys().filter((x) => x.startsWith(F) && x !== F + "filters").sort()) o[k.slice(F.length)] = b.top.get(k) as J;
+  for (const k of keysOf(b.top).filter((x) => x.startsWith(F) && x !== F + "filters").sort()) o[k.slice(F.length)] = b.top.get(k) as J;
   return ordered(o, BASE_ORDER);
 }
 /** P0-8 trap 6: the last disk text of the base (any peer's), kept as the template the model is written back into, so
@@ -201,9 +202,9 @@ function patchYaml(d: YAML.Document, n: unknown, want: J): unknown {
   if (isObj(want) && YAML.isMap(n)) {
     const seen = new Set<string>();
     for (let i = n.items.length - 1; i >= 0; i--) {
-      const p = n.items[i]!; const k = String(YAML.isScalar(p.key) ? p.key.value : p.key);
+      const p = n.items[i]; const k = String(YAML.isScalar(p.key) ? p.key.value : p.key);
       if (!(k in want) || seen.has(k)) n.items.splice(i, 1);
-      else { seen.add(k); p.value = patchYaml(d, p.value, want[k]!); }
+      else { seen.add(k); p.value = patchYaml(d, p.value, want[k]); }
     }
     for (const [k, v] of Object.entries(want)) if (!seen.has(k)) n.items.push(d.createPair(k, v));
     return n;
@@ -246,7 +247,7 @@ function parseBase(text: string): Obj | null {
     if (d.errors.length) return null;
     const v = d.toJS({ maxAliasCount: 0 }) as unknown;
     if (v === null || v === undefined) return {};
-    return isObj(v) && !tooDeep(v) ? (v as Obj) : null;
+    return isObj(v) && !tooDeep(v) ? v : null;
   } catch { return null; }
 }
 function ingestBase(doc: LoroDoc, text: string): boolean {
@@ -261,7 +262,7 @@ function ingestBase(doc: LoroDoc, text: string): boolean {
   syncFields(b.formulas, asObj(data.formulas), new Set());
   syncFields(b.summaries, asObj(data.summaries), new Set());
   const props = asObj(data.properties);
-  for (const id of b.properties.keys()) if (!(id in props)) b.properties.delete(id);
+  for (const id of keysOf(b.properties)) if (!(id in props)) b.properties.delete(id);
   for (const [id, cfg] of Object.entries(props)) syncFields(child(b.properties, id), isObj(cfg) ? cfg : { value: cfg }, new Set());
   // views: disk views matched to CRDT views by (name, type), then by position; reorder is a list move
   const dv = (Array.isArray(data.views) ? data.views : []).map((v) => (isObj(v) ? v : {}));
@@ -283,7 +284,7 @@ function ingestBase(doc: LoroDoc, text: string): boolean {
     syncFields(m, v, new Set());
   });
   // filters: ONE atomic value; unknown top-level keys opaque
-  for (const k of b.top.keys()) if (k.startsWith(F) && !(k.slice(F.length) in data)) b.top.delete(k);
+  for (const k of keysOf(b.top)) if (k.startsWith(F) && !(k.slice(F.length) in data)) b.top.delete(k);
   for (const [k, v] of Object.entries(data)) if (!["formulas", "properties", "summaries", "views"].includes(k)) setIf(b.top, F + k, v);
   return true;
 }
@@ -299,7 +300,7 @@ export function ingestStructured(doc: LoroDoc, path: string, text: string): bool
 export function sameStructured(path: string, a: string, b: string): boolean {
   if (a === b) return true;
   try {
-    if (isCanvas(path)) { const ja = JSON.parse(a), jb = JSON.parse(b); return !tooDeep(ja) && !tooDeep(jb) && same(ja, jb); }
+    if (isCanvas(path)) { const ja: unknown = JSON.parse(a), jb: unknown = JSON.parse(b); return !tooDeep(ja) && !tooDeep(jb) && same(ja, jb); }
     const pa = parseBase(a), pb = parseBase(b);
     return pa !== null && pb !== null && same(pa, pb);
   } catch { return false; }

@@ -19,6 +19,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
+      - name: lint (Obsidian community scanner rules and CSS, 0 warnings)
+        run: pnpm lint
       - name: no obsidian imports in core
         run: "! grep -rnE \"from ['\\\"]obsidian\" packages/core"
       - name: v0.2 merge gate suites (PKT-1/2/3 guards, relay recovery, link box, padding)

@@ -82,7 +82,7 @@
 
 /* Held remote fence opener (Live Preview shield): shown, not parsed. */
 .obmp-ghost {
-  font-family: var(--font-monospace, ui-monospace, monospace);
+  font-family: var(--font-monospace, monospace);
   font-size: 0.88em;
   opacity: 0.5;
   border-bottom: 1px dashed currentColor;
@@ -115,7 +115,7 @@
   margin: 0 1px;
   border-radius: 4px;
   border: 1px solid currentColor;
-  font: 500 0.75em/1.4 var(--font-monospace, ui-monospace, monospace);
+  font: 500 0.75em/1.4 var(--font-monospace, monospace);
   vertical-align: 0.1em;
   opacity: 0.85;
   unicode-bidi: isolate;
@@ -150,14 +150,24 @@
   transition: transform 200ms var(--obmp-ease);
 }
 .obmp-seg[data-value="3"] .obmp-seg-thumb { transform: translateX(100%); }
+/* Bare buttons. Obsidian paints buttons through these variables, so clearing them drops its fill and shadow without
+   !important. */
+.obmp-seg-opt,
+.obmp-revoke,
+.obmp-rotate,
+.obmp-proposal-mark {
+  --interactive-normal: transparent;
+  --interactive-hover: transparent;
+  --input-shadow: none;
+  --input-shadow-hover: none;
+}
+
 .obmp-seg-opt {
   position: relative;
   z-index: 1;
   height: 30px;
   padding: 0;
   border: 0;
-  background: transparent !important;
-  box-shadow: none !important;
   color: var(--text-muted);
   font-size: var(--font-ui-small);
   font-weight: 550;
@@ -165,6 +175,8 @@
   transition: color 150ms ease;
 }
 .obmp-seg-opt.is-active { color: var(--text-normal); }
+/* The segment draws its own focus ring; button.* matches Obsidian's button:focus-visible ring and comes later. */
+button.obmp-seg-opt:focus-visible { box-shadow: none; }
 .obmp-seg-opt:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: -2px; border-radius: 7px; }
 
 .obmp-copy {
@@ -210,8 +222,6 @@
   height: 26px;
   padding: 0 8px;
   border: 0;
-  background: transparent !important;
-  box-shadow: none !important;
   color: var(--text-muted);
   font-size: var(--font-ui-smaller);
   cursor: pointer;
@@ -328,7 +338,7 @@
 /* Proposals: gutter glyph in the agent's shape, inline review with Accept / Reject. */
 .obmp-proposal-gutter { min-width: 20px; }
 .obmp-proposal-gutter .cm-gutterElement { display: flex; align-items: center; justify-content: center; }
-.obmp-proposal-mark { width: 16px; height: 16px; padding: 0; border-radius: 4px; border-width: 1px; cursor: pointer; box-shadow: none !important; background: transparent !important; }
+.obmp-proposal-mark { width: 16px; height: 16px; padding: 0; border-radius: 4px; border-width: 1px; cursor: pointer; }
 .obmp-proposal-mark .obmp-shape { width: 8px; height: 8px; }
 .obmp-review {
   margin: 4px 0 8px;
@@ -345,7 +355,7 @@
 .obmp-review-diff { margin: 0 -4px 8px; font-family: var(--font-monospace); font-size: var(--font-ui-smaller); white-space: pre-wrap; }
 .obmp-diff-line { padding: 0 4px; border-radius: 2px; }
 .obmp-diff-add { background: rgba(0, 158, 115, 0.14); }
-.obmp-diff-del { background: rgba(213, 94, 0, 0.12); text-decoration: line-through; text-decoration-color: var(--text-faint); }
+.obmp-diff-del { background: rgba(213, 94, 0, 0.12); text-decoration: line-through; }
 .obmp-diff-ctx { color: var(--text-muted); }
 .obmp-review-actions { display: flex; gap: 8px; }
 .obmp-review-compact { width: fit-content; max-width: 100%; padding: 8px 8px 8px 12px; }
@@ -355,4 +365,4 @@
 .obmp-review-actions button { height: 28px; }
 
 /* calm: the proposals gutter takes no space until an agent suggests something */
-.cm-editor:not(.obmp-has-proposals) .cm-gutter.obmp-proposal-gutter { display: none !important; }
+.cm-editor:not(.obmp-has-proposals) .cm-gutter.obmp-proposal-gutter { width: 0; min-width: 0; padding: 0; border: 0; }

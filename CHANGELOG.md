@@ -1,9 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.2.3 (2026-12-02)
 
 **Fixes**
 - `obmp-agent` on a key: moving or deleting a note right after the agent creates it works. The engine writes the agent's new note to the mounted folder a moment later, so the move or delete found no file on disk and failed. It now waits for the file first.
+- A note deleted by another device goes where your "Deleted files" setting says. It always went to the vault's `.trash` folder before.
+- The link and media shield covers popout windows as well as the main window.
+- The three settings (name, initials, relay) appear in Obsidian's settings search on Obsidian 1.13 and later.
+- Rotate keys and the proposal marks in the editor gutter show Obsidian's focus ring when reached with the keyboard.
+- `obmp-agent doctor` no longer follows redirects in its relay health check.
+
+**Community directory review**
+- The 0.2.2 review's 393 source and CSS findings are fixed in code: no type assertions TypeScript already knows, no `any` reads, window timers and Obsidian's DOM helpers in plugin code, `node:timers` and `node:http` in the agent, no control characters in regexes, no `!important`, `Error` rejections, `FileManager.trashFile`, and the config folder name kept in one place.
+- `pnpm lint` runs Obsidian's ESLint rules (`eslint-plugin-obsidianmd`) and a CSS check with zero warnings allowed, and CI runs it on every push.
+- Releases carry `main.js`, `manifest.json` and `styles.css` only. A tag push builds them in CI, attests `main.js` and `styles.css` (GitHub artifact attestations), and publishes the release. The root `package.json` has a `build` script for the directory's build check.
 
 ## 0.2.2 (2026-12-02)
 
