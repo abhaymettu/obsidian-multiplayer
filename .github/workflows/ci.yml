@@ -21,6 +21,8 @@ jobs:
       - run: pnpm typecheck
       - name: lint (Obsidian community scanner rules and CSS, 0 warnings)
         run: pnpm lint
+      - name: READMEs (raw image URLs on disk, no em dash or raw HTML, live links, network disclosure)
+        run: node scripts/check-readme.mjs
       - name: no obsidian imports in core
         run: "! grep -rnE \"from ['\\\"]obsidian\" packages/core"
       - name: v0.2 merge gate suites (PKT-1/2/3 guards, relay recovery, link box, padding)

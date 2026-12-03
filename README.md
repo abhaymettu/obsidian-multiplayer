@@ -1,69 +1,85 @@
 # Multiplayer for Obsidian
 
-Live co-editing of one note or one folder, end-to-end encrypted. Notes stay plain Markdown files on disk.
+Live co-editing for Obsidian notes and folders, end-to-end encrypted. Notes stay plain Markdown files on disk, and anyone without Obsidian joins from a browser with no account.
 
-**The disk is a peer.** Anything that writes a shared file (another editor, git, a script) is merged like a collaborator's typing: diffed against the last version both sides held, then applied as edits. The file on disk and the live document converge.
+[Community Plugins](https://community.obsidian.md/plugins/multiplayer) · [Latest release](https://github.com/abhaymettu/obsidian-multiplayer/releases/latest) · [Protocol spec](docs/SPEC.md) · [Security](SECURITY.md)
 
-Right-click a note or folder, choose **Share live...**, copy the link. People with Obsidian join from the link. Anyone else opens it in a browser, no install.
+![One note shared live: Obsidian on the left, the same note in a browser on the right. Sam types a new checklist item and the SR cursor moves in both.](https://raw.githubusercontent.com/abhaymettu/obsidian-multiplayer/main/docs/assets/hero.gif)
 
-## Status
+## What it does
 
-Version 0.2.3. Early, and these are its current limits.
+- **The disk is a peer.** Anything that writes a shared file (git, vim, a script, another editor) is merged like a collaborator's typing: diffed against the last version both sides held, then applied as edits. The file on disk and the live document converge.
+- **Guests need only a browser.** A share link opens at `mp-share.abhaymettu.com` in any browser. Nothing to install, no account, nothing stored in the browser.
+- **End-to-end encrypted.** The key rides in the link's `#v1.` fragment, which browsers never send to a server. The relay orders and stores ciphertext and never sees note text, file names or keys. You can run your own.
+- **Signed roles.** Each member holds a key signed with one role: Editor, Propose or Read-only. An Editor link works once. Six safety words let two members confirm the relay showed them the same history.
+- **Agents join as members.** The `obmp-agent` CLI and MCP server join a share with their own key and role. Their cursors read `[AI: name]`, and a Propose agent's edits wait for review in the editor gutter.
+- **Folders, Canvas, Bases and attachments.** A folder share carries the whole tree. Canvas cards and Bases keys merge one by one; attachments travel as encrypted blobs.
 
-| Area | State today |
-|---|---|
-| Platform | Desktop only. No phone run is on record, so the manifest says `isDesktopOnly: true`. |
-| Community Plugins | Listed at [community.obsidian.md/plugins/multiplayer](https://community.obsidian.md/plugins/multiplayer). BRAT and the release files also work. |
-| Version mix | 0.2 changes the op format. A 0.2 device and a 0.1.x device cannot share; update every device together. |
-| Obsidian Sync on a shared folder | Detected from Sync's own settings; the plugin turns on its stale-write guards for that folder and shows a notice. Excluding the folder from Sync is still the cleanest setup. |
-| Canvas and Bases | Synced as whole files inside a folder share, merged per card and per key. Not live. A `.base` keeps its comments and key order; a comment-only edit reaches other devices with the next value change. |
-| Deleting many files | Deleting more than 5 files, or 10% of a share, at once is held on that device, unsent, behind a **Share delete** or **Undo** notice. Undo writes every file back byte for byte. |
-| CJK and other IME input | A remote edit that touches text being composed waits until composition ends (at most 5 s). Covered by unit tests, not yet by a real CJK keyboard. |
-| Bundle size | `main.js` is 2.2 MB, with the CRDT engine's WASM compressed inside it. |
-| Global patches | No browser or Electron global is patched. Obsidian's sanitizer gets one hook through its own hook API, to hold remote media in shared notes. Two hooks on Obsidian objects remain: undo and redo in shared notes, and link frames on shared canvases. |
-| Share links | Every link expires after 24 hours. An Editor link, and an agent key that can edit or propose, works once: its key sits in a relay box that the first join opens and deletes. Read-only links and keys carry the key in the link. |
-| Safety words | Six words over the relay's history, shown with the edit number they were read at. They change with every edit, so compare them at the same edit. |
-| Relay restarts | The relay writes every edit to disk before it confirms it. A device that restarts after a relay lost its last edits still detaches. |
+## Install the plugin
+
+**Community Plugins**
+
+1. In Obsidian, open Settings, Community plugins, **Browse**.
+2. Search for **Multiplayer** and select **Install**.
+3. Select **Enable**.
+
+The listing is also at [community.obsidian.md/plugins/multiplayer](https://community.obsidian.md/plugins/multiplayer).
+
+**BRAT.** Install [BRAT](https://github.com/TfTHacker/obsidian42-brat), run **BRAT: Add a beta plugin for testing** and paste `abhaymettu/obsidian-multiplayer`.
+
+**Manual.** Download `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/abhaymettu/obsidian-multiplayer/releases/latest) into `<vault>/.obsidian/plugins/multiplayer/`, reload Obsidian and enable **Multiplayer** under Settings, Community plugins.
+
+Version 0.2.3 runs on Obsidian 1.11.4 or newer, on desktop. Phone support is in progress.
+
+## Share a note or folder
+
+![Three steps: right-click a folder and choose Share live, pick Can edit and copy the link, then join from a browser by typing a name.](https://raw.githubusercontent.com/abhaymettu/obsidian-multiplayer/main/docs/assets/share-steps.png)
+
+1. Right-click a note or folder in the file explorer and choose **Share live...**
+2. Pick **Can view** or **Can edit**, then **Copy link**.
+3. Send the link. People with the plugin run **Join shared note** and paste it. Anyone else opens it in a browser.
+
+Every link expires after 24 hours. **Add agent** in the same window mints a key for an AI agent; the [quickstart](docs/quickstart.md) walks through one agent from first edit to rollback.
 
 ## How it works
 
-- **Blind relay.** The relay orders and stores encrypted ops. Keys travel in the link's `#v1.` fragment, which browsers never send to a server. The relay never sees note text, file names or keys.
-- **One engine.** A Loro CRDT per note and per folder tree. The editor binds to it through CodeMirror 6; the disk binds to it through a three-way diff.
-- **Roles.** Each member holds a signed key with one role: Editor, Propose or Read-only. Every client checks the signature.
-- **Web guest.** A share link opens in any browser at `mp-share.abhaymettu.com`. Nothing is stored in the browser.
+![Architecture: on your device, Obsidian and the Markdown files on disk both bind to one Loro CRDT. Encrypted ops go to a blind relay, which forwards them to other Obsidian vaults, web guests and AI agents.](https://raw.githubusercontent.com/abhaymettu/obsidian-multiplayer/main/docs/assets/architecture.png)
 
-The protocol is specified in [docs/SPEC.md](docs/SPEC.md) and the threat model in [SECURITY.md](SECURITY.md).
+- **One engine.** A Loro CRDT per note and one per folder tree. The editor binds to it through CodeMirror 6; the disk binds to it through a three-way diff.
+- **Blind relay.** `obre1-relay` orders and stores encrypted ops, checks signatures and roles, and writes every edit to disk before it confirms it. It sees ciphertext, room ids and timing.
+- **Keys.** Editor links, and agent keys that can edit or propose, keep their key in a relay box that the first join opens and deletes. Read-only links carry the key in the link.
+- **Safety words.** Six words over the relay's history, shown with the edit number they were read at. They change with every edit, so two members compare them at the same edit.
 
-## Install
+The protocol is specified in [docs/SPEC.md](docs/SPEC.md) and the threat model in [SECURITY.md](SECURITY.md). Agents: [docs/integration-guide.md](docs/integration-guide.md).
 
-**BRAT.** Install [BRAT](https://github.com/TfTHacker/obsidian42-brat), run **BRAT: Add a beta plugin for testing**, paste:
+## Alongside other sync
 
-```
-abhaymettu/obsidian-multiplayer
-```
-
-**Manual.** Download `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/abhaymettu/obsidian-multiplayer/releases/latest) into `<vault>/.obsidian/plugins/multiplayer/`.
-
-Then reload Obsidian and enable **Multiplayer** under Settings, Community plugins.
-
-## If your vault already syncs
-
-- **Obsidian Sync.** Exclude the shared folder under Settings, Sync, Excluded folders. Two channels on one folder can produce stale writes and conflict copies.
-- **iCloud, Dropbox.** Same rule: the live share owns the folder.
+- **Obsidian Sync.** The plugin reads Sync's own settings. When Sync also covers a shared folder, the plugin turns on its stale-write guards for that folder and shows a notice. Excluding the folder under Settings, Sync, Excluded folders is still the cleanest setup.
+- **iCloud, Dropbox.** Let the live share own the folder.
 - **Git.** Commit as usual. `.git/` is never synced.
-- `.obsidian/`, `.git/`, `.trash/`, `.env*`, `*.pem`, `*.key`, SSH keys, `.npmrc`, `.netrc` and other credential files never leave the device.
+- **Bulk deletes.** Deleting more than 5 files, or 10% of a share, at once is held on that device, unsent, behind a **Share delete** or **Undo** notice. Undo writes every file back byte for byte.
 
-## The demo relay
+## Technical notes for 0.2.3
 
-`wss://mp-relay.abhaymettu.com` is a public demo relay: capped, with no uptime promise. It sees only ciphertext, but it is one shared server. For anything you depend on, run your own ([relay/SELF-HOST.md](relay/SELF-HOST.md)) and paste its URL under Settings, Relay.
+| Area | State |
+|---|---|
+| Platform | Desktop (`isDesktopOnly: true`). Phone support is in progress. |
+| Version mix | 0.2 changed the op format. A 0.2 device and a 0.1.x device cannot share; update every device together. |
+| Canvas and Bases | Synced as whole files inside a folder share and merged per card and per key, not live. A `.base` keeps its comments and key order; a comment-only edit reaches other devices with the next value change. |
+| CJK and other IME input | A remote edit that touches text being composed waits until composition ends, at most 5 s. Covered by unit tests, not yet by a real CJK keyboard. |
+| Relay restarts | A device that restarts after the relay lost its last edits detaches from the share. |
+| Bundle | `main.js` is 2.2 MB, with the CRDT engine's WASM compressed inside it. |
+| Global patches | None on browser or Electron globals. Obsidian's sanitizer gets one hook through its own hook API, to hold remote media in shared notes. Two hooks on Obsidian objects remain: undo and redo in shared notes, and link frames on shared canvases. |
 
-## Network use
+## Network use and privacy
 
-The plugin connects only to the relay set under Settings, Relay (default: the demo relay above), and only while you have a share. Shares you keep reconnect when Obsidian opens. It sends encrypted ops, presence and capability proofs; nothing else leaves the device. Share links point at the web guest, `mp-share.abhaymettu.com`, which loads only when someone opens one. The plugin needs no account and sends no telemetry.
-
-## Agents
-
-An agent is one more writer, and files are the interface. A separate CLI, `obmp-agent`, joins a share with its own key and role: [docs/integration-guide.md](docs/integration-guide.md).
+- **Relay.** The plugin connects only to the relay set under Settings, Relay, and only while you have a share. Shares you keep reconnect when Obsidian opens. The default, `https://mp-relay.abhaymettu.com`, is a public demo relay: capped, with no uptime promise.
+- **What leaves the device.** Encrypted ops, presence and capability proofs. The relay sees ciphertext, room ids and timing; note text, file names and keys stay on members' devices.
+- **Web guest.** Share links point at `mp-share.abhaymettu.com`, which loads only when someone opens a link.
+- **Your own relay.** Run one with [relay/SELF-HOST.md](relay/SELF-HOST.md) and paste its URL under Settings, Relay.
+- **Accounts and telemetry.** The plugin needs no account or payment and sends no telemetry.
+- **Local storage.** `data.json` holds only the relay URL, your display name, your initials and `{room_id_b64u, root_path}` for each share. Device keys and links live in Obsidian's secret storage; sync state lives in IndexedDB `obmp-<vault id>`.
+- **Never shared.** `.obsidian/`, `.git/`, `.trash/`, `.env*`, `*.pem`, `*.key`, SSH keys, `.npmrc`, `.netrc` and other credential files never leave the device.
 
 ## Repository
 
@@ -80,6 +96,7 @@ An agent is one more writer, and files are the interface. A separate CLI, `obmp-
 ```sh
 pnpm install
 pnpm -r test
+pnpm lint
 ```
 
-Build and test steps: [CONTRIBUTING.md](CONTRIBUTING.md). MIT licensed.
+Build and test steps are in [CONTRIBUTING.md](CONTRIBUTING.md). MIT licensed.
