@@ -19,7 +19,7 @@ check(/^[a-z-]+$/.test(manifest.id) && !/obsidian/.test(manifest.id) && !/plugin
 check(!/obsidian/i.test(manifest.name), `manifest name "${manifest.name}" (store: no "Obsidian" in the name)`);
 check(manifest.version === pkg.version, `manifest version ${manifest.version} = package ${pkg.version}`);
 check(/^\d+\.\d+\.\d+$/.test(manifest.version) && /^\d+\.\d+\.\d+$/.test(manifest.minAppVersion), "plain x.y.z version and minAppVersion");
-check(manifest.isDesktopOnly === true, "isDesktopOnly true (stays until a physical phone run passes RSS and IME checks)");
+check(manifest.isDesktopOnly === false, "isDesktopOnly false (desktop and mobile since 0.2.4; the Web Guest passes phone-sized WebKit and Chromium runs)");
 check(manifest.description.length <= 250 && !manifest.description.includes("—"), "description <= 250 chars, no em dash");
 
 const main = readFileSync(join(pkgDir, "main.js"), "utf8");
