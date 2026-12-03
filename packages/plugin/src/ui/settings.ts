@@ -1,10 +1,12 @@
-// Settings (SPEC 8): relay URL, display name, initials. data.json holds only these plus share records.
+// Settings (SPEC 8): relay URL, display name, initials. data.json holds only these plus share records. While Obsidian
+// Sync also carries a share, one quiet row says so (the 6.10 notice shows once per vault; this row stays).
 import { type App, Modal, PluginSettingTab, Setting, type SettingDefinitionItem } from "obsidian";
 import type MultiplayerPlugin from "../main";
-import { DEFAULT_SETTINGS } from "../controller";
+import { DEFAULT_SETTINGS, SYNC_ADVICE } from "../controller";
 import { initialsOf } from "../shared/presence";
 import { shareOrigin } from "../links";
 
+const SYNC_ROW = "Obsidian Sync";
 type Key = "displayName" | "initials" | "relayUrl" | "shareOrigin";
 /** each field's normalisation, applied on every write from either settings UI */
 const CLEAN: Record<Key, (v: string) => string> = {
@@ -26,7 +28,11 @@ export class MultiplayerSettingTab extends PluginSettingTab {
   }
   /** Obsidian 1.13+: the same fields, declared, so they appear in settings search */
   override getSettingDefinitions(): SettingDefinitionItem[] {
-    return this.fields().map((f) => ({ name: f.name, control: { type: "text", key: f.key, placeholder: f.placeholder } }));
+    const ctrl = this.plugin.ctrl;
+    return [
+      ...this.fields().map((f) => ({ name: f.name, control: { type: "text" as const, key: f.key, placeholder: f.placeholder } })),
+      { name: SYNC_ROW, desc: SYNC_ADVICE, action: () => ctrl.openSyncSettings(), visible: () => ctrl.syncOverlaps() },
+    ];
   }
   override getControlValue(key: string): unknown {
     const s = this.plugin.settings;
@@ -44,6 +50,8 @@ export class MultiplayerSettingTab extends PluginSettingTab {
     const c = this.containerEl;
     c.empty();
     for (const f of this.fields()) new Setting(c).setName(f.name).addText((t) => t.setPlaceholder(f.placeholder).setValue(String(this.getControlValue(f.key))).onChange((v) => void this.setControlValue(f.key, v)));
+    const ctrl = this.plugin.ctrl;
+    if (ctrl.syncOverlaps()) new Setting(c).setName(SYNC_ROW).setDesc(SYNC_ADVICE).addButton((b) => b.setButtonText("Open Sync settings").onClick(() => ctrl.openSyncSettings()));
   }
 }
 

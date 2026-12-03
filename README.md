@@ -29,7 +29,7 @@ The listing is also at [community.obsidian.md/plugins/multiplayer](https://commu
 
 **Manual.** Download `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/abhaymettu/obsidian-multiplayer/releases/latest) into `<vault>/.obsidian/plugins/multiplayer/`, reload Obsidian and enable **Multiplayer** under Settings, Community plugins.
 
-Version 0.2.4 runs on Obsidian 1.11.4 or newer, on desktop and mobile.
+Version 0.2.5 runs on Obsidian 1.11.4 or newer, on desktop and mobile.
 
 ## Share a note or folder
 
@@ -39,7 +39,7 @@ Version 0.2.4 runs on Obsidian 1.11.4 or newer, on desktop and mobile.
 2. Pick **Can view** or **Can edit**, then **Copy link**.
 3. Send the link. People with the plugin run **Join shared note** and paste it. Anyone else opens it in a browser.
 
-Every link expires after 24 hours. Copy link reuses a View link for 12 hours, then mints a fresh one. **Add agent** in the same window mints a key for an AI agent; the [quickstart](docs/quickstart.md) walks through one agent from first edit to rollback.
+A link expires after 24 hours unless claimed. A claimed Edit link stays valid while the owner's device is online: it renews the member's access within 6 hours of the end. Copy link reuses a View link for 12 hours, then mints a fresh one. **Add agent** in the same window mints a key for an AI agent; the [quickstart](docs/quickstart.md) walks through one agent from first edit to rollback.
 
 ## How it works
 
@@ -54,12 +54,12 @@ The protocol is specified in [docs/SPEC.md](docs/SPEC.md) and the threat model i
 
 ## Alongside other sync
 
-- **Obsidian Sync.** The plugin reads Sync's own settings. When Sync also covers a shared folder, the plugin turns on its stale-write guards for that folder and shows a notice. Excluding the folder under Settings, Sync, Excluded folders is still the cleanest setup.
+- **Obsidian Sync.** The plugin reads Sync's own settings. When Sync also covers a shared folder, the plugin turns on its stale-write guards for that folder and shows one notice per vault (Open Sync settings or Dismiss; it closes by itself after 8 s). The plugin's settings keep an Obsidian Sync row while the overlap lasts. Excluding the folder under Settings, Sync, Excluded folders is still the cleanest setup.
 - **iCloud, Dropbox.** Let the live share own the folder.
 - **Git.** Commit as usual. `.git/` is never synced.
 - **Bulk deletes.** Deleting more than 5 files and more than 10% of a share at once is held on that device, unsent, behind a **Share delete** or **Undo** notice. Undo writes every file back byte for byte.
 
-## Technical notes for 0.2.4
+## Technical notes for 0.2.5
 
 | Area | State |
 |---|---|
@@ -78,7 +78,7 @@ The protocol is specified in [docs/SPEC.md](docs/SPEC.md) and the threat model i
 - **Web guest.** Share links point at `mp-share.abhaymettu.com`, or the origin set under Settings, Share links. It loads only when someone opens a link.
 - **Your own relay.** Run one with [relay/SELF-HOST.md](relay/SELF-HOST.md) and paste its URL under Settings, Relay.
 - **Accounts and telemetry.** The plugin needs no account or payment and sends no telemetry.
-- **Local storage.** `data.json` holds only the relay URL, the Share links origin when changed, your display name, your initials and `{room_id_b64u, root_path}` for each share. Device keys and links live in Obsidian's secret storage (its local storage on versions without one); sync state lives in IndexedDB `obmp-<vault id>`. Obsidian's local storage also keeps two per-share flags, `obmp-haslink-<room>` and `obmp-shield-<room>`. The Web Guest keeps only its light or dark choice in `localStorage` (`obmp-theme`).
+- **Local storage.** `data.json` holds only the relay URL, the Share links origin when changed, your display name, your initials, `{room_id_b64u, root_path}` for each share and, once the Sync notice has shown, `syncNoticeShown: true`. Device keys and links live in Obsidian's secret storage (its local storage on versions without one); sync state lives in IndexedDB `obmp-<vault id>`. Obsidian's local storage also keeps two per-share flags, `obmp-haslink-<room>` and `obmp-shield-<room>`. The Web Guest keeps only its light or dark choice in `localStorage` (`obmp-theme`).
 - **Never shared.** `.obsidian/`, `.git/`, `.trash/`, `.env*`, `*.pem`, `*.key`, SSH keys, `.npmrc`, `.netrc` and other credential files never leave the device.
 
 ## Repository

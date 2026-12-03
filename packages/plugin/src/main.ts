@@ -2,12 +2,12 @@
 import { type Editor, MarkdownView, Notice, Platform, Plugin, type TAbstractFile } from "obsidian";
 import { around } from "monkey-around";
 import type { EditorView } from "@codemirror/view";
-import { Controller, DEFAULT_SETTINGS, Refused, type Settings, type ShareRecord } from "./controller";
+import { Controller, DEFAULT_SETTINGS, Refused, type Settings, dataOf, settingsFromData } from "./controller";
 import { freeFolder } from "./share-roots";
 import { copyFor, copyKey } from "./shared/copy";
 import { multiplayerEditorExtension } from "./editor-ext";
 import { obsidianKeyPort } from "./ports";
-import { LinkBook, shareOrigin } from "./links";
+import { LinkBook } from "./links";
 import { ShareModal } from "./ui/share-modal";
 import { StatusBar } from "./ui/status-bar";
 import { JoinModal, MultiplayerSettingTab } from "./ui/settings";
@@ -15,8 +15,6 @@ import { installShield } from "./shield-obsidian";
 import { proposalsExtension } from "./proposals";
 import { shareMenuEligible } from "./share-menu";
 import { installLifecycle } from "./lifecycle";
-
-const B64U_ROOM = /^[A-Za-z0-9_-]{43}$/;
 
 export default class MultiplayerPlugin extends Plugin {
   override settings: Settings = { ...DEFAULT_SETTINGS, shares: [] };
@@ -92,21 +90,8 @@ export default class MultiplayerPlugin extends Plugin {
     new JoinModal(this.app, (l, f) => this.ctrl.joinWithNotice(l, f), link, folder).open();
   }
 
-  async loadSettings(): Promise<void> {
-    const d = ((await this.loadData()) ?? {}) as Partial<Settings>;
-    const shares: ShareRecord[] = Array.isArray(d.shares) ? d.shares.filter((r) => r && B64U_ROOM.test(String(r.room_id_b64u)) && typeof r.root_path === "string").map((r) => ({ room_id_b64u: r.room_id_b64u, root_path: r.root_path })) : [];
-    this.settings.relayUrl = typeof d.relayUrl === "string" && d.relayUrl ? d.relayUrl : DEFAULT_SETTINGS.relayUrl;
-    this.settings.shareOrigin = shareOrigin(typeof d.shareOrigin === "string" ? d.shareOrigin : "");
-    this.settings.displayName = typeof d.displayName === "string" ? d.displayName : "";
-    this.settings.initials = typeof d.initials === "string" ? d.initials : "";
-    this.settings.shares = shares;
-  }
-
-  async saveSettings(): Promise<void> {
-    const s = this.settings;
-    // shareOrigin is written only when it differs from the default, so a default data.json keeps its four keys (KILL-07)
-    const origin = s.shareOrigin === DEFAULT_SETTINGS.shareOrigin ? {} : { shareOrigin: s.shareOrigin };
-    await this.saveData({ relayUrl: s.relayUrl, ...origin, displayName: s.displayName, initials: s.initials, shares: s.shares.map((r) => ({ room_id_b64u: r.room_id_b64u, root_path: r.root_path })) });
-  }
+  /** in place: the Controller holds this same object */
+  async loadSettings(): Promise<void> { Object.assign(this.settings, settingsFromData(await this.loadData())); }
+  async saveSettings(): Promise<void> { await this.saveData(dataOf(this.settings)); }
   override async onExternalSettingsChange(): Promise<void> { await this.loadSettings(); this.statusBar?.render(); }
 }

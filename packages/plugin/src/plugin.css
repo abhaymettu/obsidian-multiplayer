@@ -145,7 +145,6 @@ button.obmp-seg-opt:focus-visible { box-shadow: none; }
 .obmp-fp-label { font-size: var(--font-ui-smaller); color: var(--text-muted); }
 .obmp-fp-words { font-family: var(--font-monospace); font-size: var(--font-ui-small); margin-top: 2px; }
 
-.obmp-notice-btn { margin-top: 8px; }
 .obmp-notice-row { display: flex; gap: 8px; margin-top: 8px; }
 .obmp-join-modal .obmp-wide { width: 100%; min-width: 240px; }
 

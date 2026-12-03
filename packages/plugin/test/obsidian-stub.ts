@@ -6,12 +6,23 @@ export class TAbstractFile { path: string; constructor(path: string) { this.path
 export class TFile extends TAbstractFile { stat = { size: 1, mtime: 0, ctime: 0 }; }
 export class TFolder extends TAbstractFile {}
 export const notices: string[] = [];
+/** every Notice instance, with its timeout and fragment, for tests that read buttons or stickiness */
+export const noticeLog: Notice[] = [];
 export class Notice {
   static shown: string[] = notices;
   message: string;
-  constructor(message: string) { this.message = message; notices.push(message); }
-  hide(): void {}
+  fragment: FakeEl | null;
+  timeout: number | undefined;
+  hidden = false;
+  constructor(message: string | FakeEl, timeout?: number) {
+    this.fragment = typeof message === "string" ? null : message;
+    this.message = typeof message === "string" ? message : message.textContent;
+    this.timeout = timeout; notices.push(this.message); noticeLog.push(this);
+  }
+  hide(): void { this.hidden = true; }
 }
+// Obsidian's global createFragment()
+(globalThis as unknown as { createFragment?: () => FakeEl }).createFragment ??= () => new FakeEl("fragment");
 export class Modal {
   app: unknown; modalEl = new FakeEl(); titleEl = new FakeEl(); contentEl = new FakeEl();
   constructor(app: unknown) { this.app = app; }

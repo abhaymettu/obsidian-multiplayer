@@ -11,6 +11,7 @@ import { RemoteBinding, bindingExtensions } from "./shared/binding";
 import { type PeerView, settleAgentShapes, trustPresence, vaultPathFor } from "./shared/presence";
 import { parseInvite } from "./shared/invite";
 import { wsBase } from "./shared/net";
+import { shareOrigin } from "./links";
 import { SHARE_ORIGIN } from "@obsidian-mp/core/origin";
 import { browserClock, cryptoRandom, idbStorePort, obsidianKeyPort, obsidianTransport, vaultDiskPort } from "./ports";
 import { guessVolume, probeVolume } from "./volume-probe";
@@ -18,8 +19,32 @@ import { BacklinkRewriter } from "./backlinks";
 import { syncCovers, syncScope, type SyncPlugin } from "./sync-detect";
 
 export interface ShareRecord { room_id_b64u: string; root_path: string }
-export interface Settings { relayUrl: string; shareOrigin: string; displayName: string; initials: string; shares: ShareRecord[] }
+/** syncNoticeShown: the Sync notice (6.10) already showed once in this vault; it never shows again */
+export interface Settings { relayUrl: string; shareOrigin: string; displayName: string; initials: string; shares: ShareRecord[]; syncNoticeShown?: boolean }
 export const DEFAULT_SETTINGS: Settings = { relayUrl: "https://mp-relay.abhaymettu.com", shareOrigin: SHARE_ORIGIN, displayName: "", initials: "", shares: [] };
+const B64U_ROOM = /^[A-Za-z0-9_-]{43}$/;
+/** data.json to Settings: anything malformed falls back to the default */
+export function settingsFromData(data: unknown): Settings {
+  const d = (data ?? {}) as Partial<Settings>;
+  return {
+    relayUrl: typeof d.relayUrl === "string" && d.relayUrl ? d.relayUrl : DEFAULT_SETTINGS.relayUrl,
+    shareOrigin: shareOrigin(typeof d.shareOrigin === "string" ? d.shareOrigin : ""),
+    displayName: typeof d.displayName === "string" ? d.displayName : "",
+    initials: typeof d.initials === "string" ? d.initials : "",
+    shares: Array.isArray(d.shares) ? d.shares.filter((r) => r && B64U_ROOM.test(String(r.room_id_b64u)) && typeof r.root_path === "string").map((r) => ({ room_id_b64u: r.room_id_b64u, root_path: r.root_path })) : [],
+    syncNoticeShown: d.syncNoticeShown === true,
+  };
+}
+/** Settings to data.json. shareOrigin and syncNoticeShown are written only when they differ from the default, so a
+ *  default data.json keeps its four keys (KILL-07) */
+export function dataOf(s: Settings): Record<string, unknown> {
+  return {
+    relayUrl: s.relayUrl, ...(s.shareOrigin === DEFAULT_SETTINGS.shareOrigin ? {} : { shareOrigin: s.shareOrigin }), displayName: s.displayName, initials: s.initials,
+    shares: s.shares.map((r) => ({ room_id_b64u: r.room_id_b64u, root_path: r.root_path })), ...(s.syncNoticeShown ? { syncNoticeShown: true } : {}),
+  };
+}
+const SYNC_NOTICE_MS = 8_000;
+export const SYNC_ADVICE = "Obsidian Sync also syncs a shared folder. Exclude it in Sync settings for the cleanest result.";
 export interface Host { app: App; settings: Settings; save(): Promise<void> }
 interface ViewBinding { binding: RemoteBinding; vaultPath: string; room: string; compartment: Compartment }
 export interface RoomStatus { state: ShareState; epoch: number; headSeq: number }
@@ -38,7 +63,6 @@ export class Controller {
   private opListeners = new Set<(op: OpEvent) => void>();
   private listeners = new Set<() => void>();
   private propListeners = new Set<() => void>();
-  private syncNoticeShown = new Set<string>();
   private store: ReturnType<typeof idbStorePort> | null = null;
   private engineReady: Promise<Engine> | null = null;
   readonly backlinks: BacklinkRewriter;
@@ -218,26 +242,35 @@ export class Controller {
     if (this.heldNotice.has(room)) return;
     const frag = createFragment();
     frag.createDiv({ text: "Files deleted here. Not shared yet.", cls: "obmp-notice-text" });
-    const share = frag.createEl("button", { text: "Share delete", cls: "obmp-notice-btn" });
-    const undo = frag.createEl("button", { text: "Undo", cls: "mod-cta obmp-notice-btn" });
+    const row = frag.createDiv({ cls: "obmp-notice-row" });
+    const share = row.createEl("button", { text: "Share delete" });
+    const undo = row.createEl("button", { text: "Undo", cls: "mod-cta" });
     const n = new Notice(frag, 0); this.heldNotice.set(room, n);
     const pick = (f: "shareDeletes" | "undoDeletes") => { n.hide(); this.heldNotice.delete(room); void this.handle(room)?.[f]?.(); };
     share.addEventListener("click", () => pick("shareDeletes"));
     undo.addEventListener("click", () => pick("undoDeletes"));
   }
 
-  /** 6.10 notice, once per share per session: from the DUAL_CHANNEL alert or our own Sync check. */
+  /** 6.10 notice, once per vault, ever: from the DUAL_CHANNEL alert or our own Sync check, for whichever share comes
+   *  first. The flag is saved before it shows, so a relaunch, a second share or the alert never shows another; the
+   *  advice stays in the plugin's settings (syncOverlaps). Dual-channel mode does not depend on it. */
   showSyncNotice(room: string, fromAlert: boolean): void {
-    if (this.syncNoticeShown.has(room)) return;
+    if (this.host.settings.syncNoticeShown) return;
     const rec = this.rec(room);
     if (!fromAlert && !(rec && this.syncCovers(rec.root_path))) return;
-    this.syncNoticeShown.add(room);
+    this.host.settings.syncNoticeShown = true; void this.host.save();
     const frag = createFragment();
-    frag.createDiv({ text: "Obsidian Sync also syncs this folder. Exclude it in Sync settings for the cleanest result.", cls: "obmp-notice-text" });
-    const btn = frag.createEl("button", { text: "Open Sync settings", cls: "mod-cta obmp-notice-btn" });
-    const n = new Notice(frag, 0);
-    btn.addEventListener("click", () => { n.hide(); const setting = (this.app as unknown as { setting?: { open(): void; openTabById(id: string): void } }).setting; setting?.open(); setting?.openTabById("sync"); });
+    frag.createDiv({ text: SYNC_ADVICE, cls: "obmp-notice-text" });
+    const row = frag.createDiv({ cls: "obmp-notice-row" });
+    const open = row.createEl("button", { text: "Open Sync settings", cls: "mod-cta" });
+    const dismiss = row.createEl("button", { text: "Dismiss" });
+    const n = new Notice(frag, SYNC_NOTICE_MS);
+    open.addEventListener("click", () => { n.hide(); this.openSyncSettings(); });
+    dismiss.addEventListener("click", () => n.hide());
   }
+  openSyncSettings(): void { const setting = (this.app as unknown as { setting?: { open(): void; openTabById(id: string): void } }).setting; setting?.open(); setting?.openTabById("sync"); }
+  /** Sync also carries a share (its own check or a DUAL_CHANNEL alert): the settings tab shows the advice */
+  syncOverlaps(): boolean { return this.host.settings.shares.some((r) => this.syncCovers(r.root_path)) || this.alerts.some((a) => a.code === "DUAL_CHANNEL"); }
 
   private syncPlugin(): SyncPlugin { return (this.app as unknown as { internalPlugins?: { getPluginById?(id: string): SyncPlugin } }).internalPlugins?.getPluginById?.("sync"); }
   private syncCovers(root: string): boolean { return syncCovers(this.syncPlugin(), root); }

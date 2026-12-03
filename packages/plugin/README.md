@@ -10,7 +10,7 @@ Live co-editing for Obsidian notes and folders, end-to-end encrypted. This packa
 2. Search for **Multiplayer** and select **Install**.
 3. Select **Enable**.
 
-Or open the listing at [community.obsidian.md/plugins/multiplayer](https://community.obsidian.md/plugins/multiplayer). Version 0.2.4 runs on Obsidian 1.11.4 or newer, on desktop and mobile.
+Or open the listing at [community.obsidian.md/plugins/multiplayer](https://community.obsidian.md/plugins/multiplayer). Version 0.2.5 runs on Obsidian 1.11.4 or newer, on desktop and mobile.
 
 ## Use
 
@@ -18,7 +18,7 @@ Or open the listing at [community.obsidian.md/plugins/multiplayer](https://commu
 2. Pick **Can view** or **Can edit**, then **Copy link**.
 3. People with the plugin run **Join shared note** and paste the link. Anyone else opens it in a browser.
 
-Every link expires after 24 hours.
+A link expires after 24 hours unless claimed; a claimed Edit link renews while the owner's device is online.
 
 ## Presence
 
@@ -30,7 +30,7 @@ Every collaborator has a colour from the Okabe-Ito palette, a shape (circle, squ
 - **What leaves the device.** Encrypted ops, presence and capability proofs. The relay sees ciphertext, room ids and timing; note text, file names and keys stay on members' devices. Keys travel in the link's `#v1.` fragment, which browsers never send to a server.
 - **Web guest.** Share links point at `mp-share.abhaymettu.com`, which loads only when someone opens a link.
 - **Accounts and telemetry.** The plugin needs no account or payment and sends no telemetry.
-- **Local storage.** `data.json` holds only the relay URL, your display name, your initials and `{room_id_b64u, root_path}` for each share. Device keys and links live in Obsidian's secret storage; sync state lives in IndexedDB `obmp-<vault id>`.
+- **Local storage.** `data.json` holds only the relay URL, your display name, your initials, `{room_id_b64u, root_path}` for each share and, once the Sync notice has shown, `syncNoticeShown: true`. Device keys and links live in Obsidian's secret storage; sync state lives in IndexedDB `obmp-<vault id>`.
 
 ## Build
 

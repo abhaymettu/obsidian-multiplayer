@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.5 (2026-12-03)
+
+**Fixes**
+- The Obsidian Sync notice shows once per vault and closes by itself after 8 s, with a Dismiss button. Before, it stayed on screen until Sync settings opened, came back at every launch, and stacked one per share.
+- While Sync also carries a share, the plugin's settings show one Obsidian Sync row that opens Sync settings.
+
 ## 0.2.4 (2026-12-03)
 
 **Fixes**
