@@ -1,4 +1,4 @@
-# Multiplayer for Obsidian
+# Coedit
 
 Live co-editing for Obsidian notes and folders, end-to-end encrypted. Notes stay plain Markdown files on disk, and anyone without Obsidian joins from a browser with no account.
 
